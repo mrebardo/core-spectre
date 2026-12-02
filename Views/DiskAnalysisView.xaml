@@ -105,7 +105,7 @@
             <Button x:Name="FindButton" DockPanel.Dock="Right" Style="{DynamicResource BtnPill}" Content="Find" Click="Find_Click" Margin="6,0,0,0"/>
             <Grid>
                 <TextBox x:Name="SearchBox" Height="30" Padding="10,0" VerticalContentAlignment="Center" TextChanged="Search_TextChanged" PreviewKeyDown="Search_PreviewKeyDown" AutomationProperties.LabeledBy="{Binding ElementName=SearchLabel}"/>
-                <TextBlock x:Name="SearchPlaceholder" Text="Name, path or *.zip" IsHitTestVisible="False" VerticalAlignment="Center" Margin="11,0" FontSize="12" Foreground="{DynamicResource BrushTextMuted}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock x:Name="SearchPlaceholder" Text="Folder, file, path or *.zip" IsHitTestVisible="False" VerticalAlignment="Center" Margin="14,0,10,0" FontSize="12" Foreground="{DynamicResource BrushTextMuted}" TextTrimming="CharacterEllipsis"/>
             </Grid>
         </DockPanel>
 
@@ -131,6 +131,9 @@
                                         <Path.RenderTransform><RotateTransform Angle="{Binding Angle}"/></Path.RenderTransform>
                                     </Path>
                                 </Button>
+                                <Path DockPanel.Dock="Left" Data="{StaticResource IconFolder}" Width="12" Height="12" Stretch="Uniform"
+                                      Fill="{DynamicResource BrushTextSecondary}" VerticalAlignment="Center" Margin="0,0,6,0"
+                                      Visibility="{Binding FolderIconVisibility}"/>
                                 <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                             </DockPanel>
                         </DataTemplate>

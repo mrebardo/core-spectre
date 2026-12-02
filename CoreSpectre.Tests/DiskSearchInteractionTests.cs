@@ -55,6 +55,8 @@ public class DiskSearchInteractionTests
                     Assert.Empty(view.SearchBox.Text);
                     view.SearchBox.Text = "Осень"; // A folder must be searchable even when the previous view listed only files.
                     await UntilAsync(() => view.ResultsGrid.Items.Count == 1 && status == "Найдено: 1", view);
+                    view.SearchBox.Text = Path.Combine(root, "Осень") + Path.DirectorySeparatorChar; // Trailing slash must still match the folder itself.
+                    await UntilAsync(() => view.ResultsGrid.Items.Count == 1 && status == "Найдено: 1", view);
                     view.SearchBox.Text = "совсем другое имя";
                     await UntilAsync(() => view.ResultsGrid.Items.Count == 0 && status == "Ничего не найдено.", view);
                     view.SearchBox.Text = @"Весна\Отчёт";

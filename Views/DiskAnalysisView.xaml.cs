@@ -73,11 +73,11 @@ public partial class DiskAnalysisView : UserControl
         ExplorerButton.Content = L("Explorer", "Проводник");
         ExportButton.Content = L("Export CSV", "Экспорт CSV");
         SearchLabel.Text = L("Search", "Поиск");
-        SearchPlaceholder.Text = L("Name, path or mask, e.g. *.zip", "Имя, путь или маска, например *.zip");
+        SearchPlaceholder.Text = L("Folder, file, path or mask (*.zip)", "Папка, файл, путь или маска (*.zip)");
         SearchBox.ToolTip = SearchPlaceholder.Text;
         FindButton.Content = L("Find", "Найти");
         RevealButton.Content = L("Show in tree", "Показать в дереве");
-        LocationColumn.Header = L("Folder", "Папка");
+        LocationColumn.Header = L("Location", "Расположение");
         NameColumn.Header = L("Name", "Имя");
         LogicalColumn.Header = L("Size", "Размер");
         AllocatedColumn.Header = L("On disk", "На диске");
@@ -545,6 +545,8 @@ public partial class DiskAnalysisView : UserControl
         }
 
         public bool IsLive => _live.HasValue;
+        public bool IsDirectory => _live is { } l ? l.IsDirectory : Entry.IsDirectory;
+        public Visibility FolderIconVisibility => IsDirectory ? Visibility.Visible : Visibility.Collapsed;
         public int Id => _row.Id;
         public DiskScanEntry Entry => _index![_row.Id];
         public bool Flat => !_tree;

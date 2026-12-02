@@ -93,6 +93,9 @@ public class UiLoadingTests
                 var scanPos = storage.DiskAnalyzer.ScanButton.TranslatePoint(new Point(), storage.DiskAnalyzer);
                 var drivePos = storage.DiskAnalyzer.DriveButton.TranslatePoint(new Point(), storage.DiskAnalyzer);
                 Assert.Equal(scanPos.Y, drivePos.Y, 1);
+                var caretX = storage.DiskAnalyzer.SearchBox.GetRectFromCharacterIndex(0).Left;
+                var phX = storage.DiskAnalyzer.SearchPlaceholder.TranslatePoint(new Point(), storage.DiskAnalyzer.SearchBox).X;
+                Assert.True(phX >= caretX, $"Placeholder X ({phX}) overlapped caret X ({caretX})");
                 storage.AnalyzerSectionButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
                 var cleanupChoice = Assert.IsType<MenuItem>(storage.AnalyzerSectionButton.ContextMenu.Items[0]);
                 Assert.Equal("Области безопасной очистки", cleanupChoice.Header);

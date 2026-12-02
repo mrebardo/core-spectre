@@ -18,6 +18,7 @@ internal static class DiskScanResults
         bool descending, string search, IReadOnlySet<int> expanded, DiskGrowthResult? growth, CancellationToken token)
     {
         search = search.Trim().Trim('"').Replace('/', '\\');
+        if (search.Length > 3) search = search.TrimEnd('\\');
         bool byPath = search.Contains('\\');
         bool wildcard = search.AsSpan().IndexOfAny('*', '?') >= 0;
         string pattern = wildcard && byPath && !Path.IsPathFullyQualified(search) ? "*\\" + search.TrimStart('\\') : search;
