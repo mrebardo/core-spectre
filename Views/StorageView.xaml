@@ -3,6 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:views="clr-namespace:CoreSpectre.Views"
              mc:Ignorable="d" 
              d:DesignHeight="600" d:DesignWidth="800">
     <Grid x:Name="RootGrid">
@@ -38,14 +39,14 @@
         </Border>
 
         <!-- Split view: Targets & Console Activity Log -->
-        <Grid Grid.Row="2">
+        <Grid x:Name="CleanupWorkspace" Grid.Row="2">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="380"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Cleanable Targets / Large Folders -->
-            <Border Grid.Column="0" Background="{DynamicResource BrushBgSurface}" BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,12,0">
+            <!-- Safe cleanup targets -->
+            <Border x:Name="CleanupPane" Grid.Column="0" Background="{DynamicResource BrushBgSurface}" BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="14" Padding="20" Margin="0,0,12,0">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
@@ -53,27 +54,11 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <Grid Grid.Row="0" Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" x:Name="CleanTargetsTitle" Text="SAFE CLEANUP TARGETS" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextMuted}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <!-- Temp Age Filter -->
+                    <DockPanel Grid.Row="0" Margin="0,0,0,14" SizeChanged="CleanupHeader_SizeChanged">
+                        <StackPanel x:Name="CleanupToolbar" DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                             <Button x:Name="BtnTempAgeFilter" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0" Click="BtnTempAgeFilter_Click" ToolTip="Only delete Temp files older than N days">
-                                <TextBlock x:Name="TxtTempAgeFilter" Text="Age: All" FontSize="11" Foreground="{DynamicResource BrushTextSecondary}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="TxtTempAgeFilter" Text="Temp: All" FontSize="11" Foreground="{DynamicResource BrushTextSecondary}" VerticalAlignment="Center"/>
                             </Button>
-
-                            <!-- Large Folders / Files & Backups Toggle -->
-                            <Button x:Name="BtnLargeFoldersMode" Style="{StaticResource BtnPill}" Padding="10,4" Margin="0,0,6,0" Click="BtnLargeFoldersMode_Click" ToolTip="Analyze heavy folders, large files (>100 MB) and backups">
-                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <Path Data="{StaticResource IconFolder}" Width="11" Height="11" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="TxtLargeFoldersMode" Text="Analyze Disk" FontSize="11" Foreground="{DynamicResource BrushTextSecondary}" VerticalAlignment="Center"/>
-                                </StackPanel>
-                            </Button>
-
-                            <!-- Sort Button -->
                             <Button x:Name="BtnSortTargets" Style="{StaticResource BtnPill}" Padding="10,4" Click="BtnSortTargets_Click" ToolTip="Sort Targets">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Path Data="{StaticResource IconSlidersHorizontal}" Width="11" Height="11" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center"/>
@@ -81,7 +66,18 @@
                                 </StackPanel>
                             </Button>
                         </StackPanel>
-                    </Grid>
+                        <Grid HorizontalAlignment="Left" VerticalAlignment="Center">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="CleanTargetsTitle" Text="SAFE CLEANUP TARGETS" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextMuted}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                            <Button Grid.Column="1" x:Name="BtnDiskAnalysis" Style="{StaticResource BtnIconCircle}" Margin="4,0,0,0" Click="StorageSectionMenu_Click"
+                                    ToolTip="Select storage view" AutomationProperties.Name="Select storage view">
+                                <Path Data="{StaticResource IconChevronDown}" Width="9" Height="9" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform"/>
+                            </Button>
+                        </Grid>
+                    </DockPanel>
 
                     <ListBox Grid.Row="1" x:Name="CleanTargetsList">
                         <ListBox.ItemContainerStyle>
@@ -135,46 +131,7 @@
                         </ListBox.ItemTemplate>
                     </ListBox>
 
-                    <!-- Large Directories Analyzer View -->
-                    <ListBox Grid.Row="1" x:Name="LargeFoldersList" Visibility="Collapsed">
-                        <ListBox.ItemContainerStyle>
-                            <Style TargetType="ListBoxItem">
-                                <Setter Property="Padding" Value="0"/>
-                                <Setter Property="Margin" Value="0,0,0,6"/>
-                                <Setter Property="Focusable" Value="False"/>
-                                <Setter Property="Template">
-                                    <Setter.Value>
-                                        <ControlTemplate TargetType="ListBoxItem">
-                                            <ContentPresenter/>
-                                        </ControlTemplate>
-                                    </Setter.Value>
-                                </Setter>
-                            </Style>
-                        </ListBox.ItemContainerStyle>
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <Border Background="{DynamicResource BrushBgBase}" BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="8" Padding="14,10">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <Path Grid.Column="0" Data="{StaticResource IconFolder}" Width="14" Height="14" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding Path}" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource BrushTextPrimary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,10,0"/>
-                                        <TextBlock Grid.Column="2" Text="{Binding FormattedSize}" FontWeight="SemiBold" FontSize="12.5" Foreground="{DynamicResource BrushTextPrimary}" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                                        <Button Grid.Column="3" Style="{StaticResource BtnPill}" Padding="8,4" Click="BtnOpenLargeFolder_Click" Tag="{Binding Path}" ToolTip="Open in Explorer">
-                                            <Path Data="{StaticResource IconArrowUpRight}" Width="10" Height="10" Fill="{DynamicResource BrushTextPrimary}" Stretch="Uniform"/>
-                                        </Button>
-                                    </Grid>
-                                </Border>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
-
-                    <WrapPanel Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
+                    <WrapPanel x:Name="CleanupActions" Grid.Row="2" Orientation="Horizontal" Margin="0,12,0,0">
                         <Button x:Name="BtnScanJunk" Style="{StaticResource BtnPill}" Click="BtnScanJunk_Click" Margin="0,0,8,4">
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="{StaticResource IconArrowClockwise}" Width="12" Height="12" Fill="{DynamicResource BrushTextPrimary}" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
@@ -222,7 +179,7 @@
             </Border>
 
             <!-- Live Terminal / Console Output -->
-            <Border Grid.Column="1" Background="{DynamicResource BrushBgSurface}" BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="14" Padding="16">
+            <Border x:Name="StorageConsole" Grid.Column="1" Background="{DynamicResource BrushBgSurface}" BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="14" Padding="16">
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
@@ -255,5 +212,20 @@
                 </Grid>
             </Border>
         </Grid>
+
+        <Border x:Name="AnalyzerWorkspace" Grid.Row="2" Visibility="Collapsed" Background="{DynamicResource BrushBgSurface}"
+                BorderBrush="{DynamicResource BrushBorderCard}" BorderThickness="1" CornerRadius="14" Padding="20">
+            <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="0,0,0,10">
+                    <TextBlock x:Name="AnalyzerTitle" Text="DISK ANALYZER" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextMuted}" VerticalAlignment="Center"/>
+                    <Button x:Name="AnalyzerSectionButton" Style="{StaticResource BtnIconCircle}" Margin="4,0,0,0" Click="StorageSectionMenu_Click"
+                            ToolTip="Select storage view" AutomationProperties.Name="Select storage view">
+                        <Path Data="{StaticResource IconChevronDown}" Width="9" Height="9" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform"/>
+                    </Button>
+                </StackPanel>
+                <views:DiskAnalysisView Grid.Row="1" x:Name="DiskAnalyzer"/>
+            </Grid>
+        </Border>
     </Grid>
 </UserControl>

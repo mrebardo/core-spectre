@@ -53,13 +53,6 @@ public record StorageCleanupOptions(
     int TempMinAgeDays = 0
 );
 
-public record LargeDirectory(
-    string Path,
-    long SizeBytes,
-    string FormattedSize,
-    bool IsBackupNote = false
-);
-
 public record TargetFilePreview(
     string Name,
     string FullPath,
@@ -78,7 +71,8 @@ public record ElevatedCleanupJob(
     bool CleanDismResetBase,
     List<string> DisabledTargetKeys,
     string Action = "cleanup",
-    int TempMinAgeDays = 0
+    int TempMinAgeDays = 0,
+    string? AnalysisRoot = null
 );
 
 public record ElevatedWorkerRunResult(
@@ -86,6 +80,8 @@ public record ElevatedWorkerRunResult(
     CleanResult? Result,
     string? ErrorMessage
 );
+
+internal sealed record DiskScanRunResult(bool ElevationCancelled, DiskScanIndex? Index, string? ErrorMessage);
 
 internal sealed record ProcessWatchdogResult(
     int ExitCode,
@@ -418,14 +414,29 @@ public static partial class StorageService
         }
     }
 
-    private static bool IsProtectedSelfExtractionPath(string fullPath)
+    private static readonly string DotNetSelfExtractionDir = GetDotNetSelfExtractionDir();
+    private static readonly string DotNetSelfExtractionPrefix = DotNetSelfExtractionDir + Path.DirectorySeparatorChar;
+
+    private static string GetDotNetSelfExtractionDir()
     {
         try
         {
-            string dotNetTemp = Path.GetFullPath(Path.Combine(Path.GetTempPath(), ".net")).TrimEnd(Path.DirectorySeparatorChar);
+            return Path.GetFullPath(Path.Combine(Path.GetTempPath(), ".net")).TrimEnd(Path.DirectorySeparatorChar);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static bool IsProtectedSelfExtractionPath(string fullPath)
+    {
+        if (string.IsNullOrEmpty(DotNetSelfExtractionDir)) return false;
+        try
+        {
             string normalized = Path.GetFullPath(fullPath).TrimEnd(Path.DirectorySeparatorChar);
-            return normalized.Equals(dotNetTemp, StringComparison.OrdinalIgnoreCase) ||
-                   normalized.StartsWith(dotNetTemp + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            return normalized.Equals(DotNetSelfExtractionDir, StringComparison.OrdinalIgnoreCase) ||
+                   normalized.StartsWith(DotNetSelfExtractionPrefix, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -500,7 +511,7 @@ public static partial class StorageService
         return dirs;
     }
 
-    public static List<CleanableTarget> ScanTempLocations(bool isEn = true, UserSettingsModel? settings = null)
+    public static List<CleanableTarget> ScanTempLocations(bool isEn = true, UserSettingsModel? settings = null, CancellationToken cancellationToken = default)
     {
         var targets = new List<CleanableTarget>();
         bool isAdmin = IsAdministrator();
@@ -511,44 +522,36 @@ public static partial class StorageService
 
         // 1. User Temp (%TEMP%)
         string userTemp = Path.GetTempPath();
-        if (TryGetCleanupRoot(userTemp, out _))
+        if (!cancellationToken.IsCancellationRequested && TryGetCleanupRoot(userTemp, out _))
         {
-            var (bytes, count) = GetDirectorySizeSafe(userTemp, minAgeDays: settings.TempMinAgeDays);
+            var (bytes, count) = GetDirectorySizeSafe(userTemp, cleanableOnly: false, minAgeDays: settings.TempMinAgeDays, cancellationToken);
             string name = isEn ? "User Temporary Files (%TEMP%)" : "Пользовательский кэш (%TEMP%)";
             targets.Add(new CleanableTarget(name, userTemp, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("user_temp", settings.CleanTempFiles), Key: "user_temp"));
         }
 
         // 2. Windows Temp
         string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
-        if (Directory.Exists(winTemp))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(winTemp))
         {
-            if (isAdmin)
-            {
-                var (bytes, count) = GetDirectorySizeSafe(winTemp, minAgeDays: settings.TempMinAgeDays);
-                string name = isEn ? "Windows System Temp Cache" : "Системный кэш Windows Temp";
-                targets.Add(new CleanableTarget(name, winTemp, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("win_temp", settings.CleanTempFiles), Key: "win_temp"));
-            }
-            else
-            {
-                var (totalBytes, count) = GetDirectorySizeSafe(winTemp, cleanableOnly: false, minAgeDays: settings.TempMinAgeDays);
-                string name = isEn ? "Windows System Temp (Admin Required)" : "Системный кэш Windows Temp (Нужны права админа)";
-                targets.Add(new CleanableTarget(name, winTemp, totalBytes, count, RequiresAdmin: true, IsSelected: IsSelectedFor("win_temp", settings.CleanTempFiles), Key: "win_temp"));
-            }
+            var (bytes, count) = GetDirectorySizeSafe(winTemp, cleanableOnly: false, minAgeDays: settings.TempMinAgeDays, cancellationToken);
+            string name = isAdmin
+                ? (isEn ? "Windows System Temp Cache" : "Системный кэш Windows Temp")
+                : (isEn ? "Windows System Temp (Admin Required)" : "Системный кэш Windows Temp (Нужны права админа)");
+            targets.Add(new CleanableTarget(name, winTemp, bytes, count, RequiresAdmin: !isAdmin, IsSelected: IsSelectedFor("win_temp", settings.CleanTempFiles), Key: "win_temp"));
         }
 
         // 3. Windows Update Download Cache
         string swDist = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SoftwareDistribution", "Download");
-        if (Directory.Exists(swDist))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(swDist))
         {
+            var (totalBytes, count) = GetDirectorySizeSafe(swDist, cleanableOnly: false, cancellationToken: cancellationToken);
             if (isAdmin)
             {
-                var (bytes, count) = GetDirectorySizeSafe(swDist, cleanableOnly: true);
                 string name = isEn ? "Windows Update Download Cache" : "Кэш обновлений Windows (SoftwareDistribution)";
-                targets.Add(new CleanableTarget(name, swDist, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("sw_dist", settings.CleanSoftwareDistribution), Key: "sw_dist"));
+                targets.Add(new CleanableTarget(name, swDist, totalBytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("sw_dist", settings.CleanSoftwareDistribution), Key: "sw_dist"));
             }
             else
             {
-                var (totalBytes, count) = GetDirectorySizeSafe(swDist, cleanableOnly: false);
                 string name = totalBytes > 0
                     ? (isEn ? "Windows Update Cache (Admin Required)" : "Кэш обновлений Windows (Нужны права админа)")
                     : (isEn ? "Windows Update Download Cache" : "Кэш обновлений Windows (SoftwareDistribution)");
@@ -558,58 +561,47 @@ public static partial class StorageService
 
         // 4. Delivery Optimization Cache
         string delivOpt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SoftwareDistribution", "DeliveryOptimization");
-        if (Directory.Exists(delivOpt))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(delivOpt))
         {
+            var (totalBytes, count) = GetDirectorySizeSafe(delivOpt, cleanableOnly: false, cancellationToken: cancellationToken);
             if (isAdmin)
             {
-                var (bytes, count) = GetDirectorySizeSafe(delivOpt, cleanableOnly: true);
                 string name = isEn ? "Delivery Optimization Peer Cache" : "Кэш доставки обновлений (DeliveryOptimization)";
-                targets.Add(new CleanableTarget(name, delivOpt, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("deliv_opt", settings.CleanSoftwareDistribution), Key: "deliv_opt"));
+                targets.Add(new CleanableTarget(name, delivOpt, totalBytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("deliv_opt", settings.CleanSoftwareDistribution), Key: "deliv_opt"));
             }
-            else
+            else if (totalBytes > 0)
             {
-                var (totalBytes, count) = GetDirectorySizeSafe(delivOpt, cleanableOnly: false);
-                if (totalBytes > 0)
-                {
-                    string name = isEn ? "Delivery Optimization (Admin Required)" : "Кэш доставки обновлений (Нужны права админа)";
-                    targets.Add(new CleanableTarget(name, delivOpt, totalBytes, count, RequiresAdmin: true, IsSelected: IsSelectedFor("deliv_opt", settings.CleanSoftwareDistribution), Key: "deliv_opt"));
-                }
+                string name = isEn ? "Delivery Optimization (Admin Required)" : "Кэш доставки обновлений (Нужны права админа)";
+                targets.Add(new CleanableTarget(name, delivOpt, totalBytes, count, RequiresAdmin: true, IsSelected: IsSelectedFor("deliv_opt", settings.CleanSoftwareDistribution), Key: "deliv_opt"));
             }
         }
 
         // 5. Crash Dumps
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string crashDumps = Path.Combine(localAppData, "CrashDumps");
-        if (Directory.Exists(crashDumps))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(crashDumps))
         {
-            var (bytes, count) = GetDirectorySizeSafe(crashDumps, cleanableOnly: true);
+            var (bytes, count) = GetDirectorySizeSafe(crashDumps, cleanableOnly: false, cancellationToken: cancellationToken);
             targets.Add(new CleanableTarget(isEn ? "System Crash Dumps (CrashDumps)" : "Дампы системных сбоев (CrashDumps)", crashDumps, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("crash_dumps", settings.CleanLogsAndReports), Key: "crash_dumps"));
         }
 
         // 6. Windows Error Reporting (WER)
         string wer = Path.Combine(localAppData, "Microsoft", "Windows", "WER", "ReportArchive");
-        if (Directory.Exists(wer))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(wer))
         {
-            var (bytes, count) = GetDirectorySizeSafe(wer, cleanableOnly: true);
+            var (bytes, count) = GetDirectorySizeSafe(wer, cleanableOnly: false, cancellationToken: cancellationToken);
             targets.Add(new CleanableTarget(isEn ? "Error Reporting Archive (WER)" : "Архив отчетов об ошибках (WER)", wer, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("wer", settings.CleanLogsAndReports), Key: "wer"));
         }
 
         // 7. System Diagnostic Logs (CBS - live CBS.log excluded)
         string cbsLogs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Logs", "CBS");
-        if (Directory.Exists(cbsLogs))
+        if (!cancellationToken.IsCancellationRequested && Directory.Exists(cbsLogs))
         {
-            if (isAdmin)
-            {
-                var (bytes, count) = GetDirectorySizeSafe(cbsLogs, cleanableOnly: true);
-                string name = isEn ? "Windows CBS Diagnostic Logs" : "Системные логи Windows (CBS)";
-                targets.Add(new CleanableTarget(name, cbsLogs, bytes, count, RequiresAdmin: false, IsSelected: IsSelectedFor("cbs_logs", settings.CleanLogsAndReports), Key: "cbs_logs"));
-            }
-            else
-            {
-                var (totalBytes, count) = GetDirectorySizeSafe(cbsLogs, cleanableOnly: false);
-                string name = isEn ? "Windows CBS Logs (Admin Required)" : "Системные логи Windows (CBS) (Нужны права админа)";
-                targets.Add(new CleanableTarget(name, cbsLogs, totalBytes, count, RequiresAdmin: true, IsSelected: IsSelectedFor("cbs_logs", settings.CleanLogsAndReports), Key: "cbs_logs"));
-            }
+            var (totalBytes, count) = GetDirectorySizeSafe(cbsLogs, cleanableOnly: false, cancellationToken: cancellationToken);
+            string name = isAdmin
+                ? (isEn ? "Windows CBS Diagnostic Logs" : "Системные логи Windows (CBS)")
+                : (isEn ? "Windows CBS Logs (Admin Required)" : "Системные логи Windows (CBS) (Нужны права админа)");
+            targets.Add(new CleanableTarget(name, cbsLogs, totalBytes, count, RequiresAdmin: !isAdmin, IsSelected: IsSelectedFor("cbs_logs", settings.CleanLogsAndReports), Key: "cbs_logs"));
         }
 
         // 8. GPU & DirectX Shader Caches
@@ -617,7 +609,8 @@ public static partial class StorageService
         int gpuFiles = 0;
         foreach (var dir in GetGpuShaderCacheDirectories())
         {
-            var (b, c) = GetDirectorySizeSafe(dir, cleanableOnly: true);
+            if (cancellationToken.IsCancellationRequested) break;
+            var (b, c) = GetDirectorySizeSafe(dir, cleanableOnly: false, cancellationToken: cancellationToken);
             gpuBytes += b;
             gpuFiles += c;
         }
@@ -635,7 +628,8 @@ public static partial class StorageService
         int browserFiles = 0;
         foreach (var dir in GetBrowserCacheDirectories())
         {
-            var (b, c) = GetDirectorySizeSafe(dir, cleanableOnly: true);
+            if (cancellationToken.IsCancellationRequested) break;
+            var (b, c) = GetDirectorySizeSafe(dir, cleanableOnly: false, cancellationToken: cancellationToken);
             browserBytes += b;
             browserFiles += c;
         }
@@ -649,7 +643,7 @@ public static partial class StorageService
             Key: "browser_cache"));
 
         // 10. Recycle Bin
-        var (binBytes, binCount) = GetRecycleBinSize();
+        var (binBytes, binCount) = GetRecycleBinSize(cancellationToken);
         targets.Add(new CleanableTarget(isEn ? "Windows Recycle Bin (All Drives)" : "Корзина Windows (Все диски)", "$Recycle.Bin", binBytes, binCount, RequiresAdmin: false, IsSelected: IsSelectedFor("recycle_bin", settings.CleanRecycleBin), Key: "recycle_bin"));
 
         return targets;
@@ -1303,6 +1297,48 @@ public static partial class StorageService
         Action<string> logCallback,
         CancellationToken cancellationToken = default)
     {
+        var run = await RunElevatedJobAsync<CleanResult>(job, logCallback, null, cancellationToken).ConfigureAwait(false);
+        return new ElevatedWorkerRunResult(run.ElevationCancelled, run.Result, run.ErrorMessage);
+    }
+
+    internal static async Task<DiskScanRunResult> ScanDiskAsync(string path, bool isEn,
+        IProgress<DiskScanProgress> progress, CancellationToken cancellationToken)
+    {
+        string root = DiskAnalysisService.NormalizeLocalPath(path);
+        var entries = new List<DiskScanEntry>();
+        if (IsAdministrator())
+        {
+            return await Task.Run(() =>
+            {
+                var summary = DiskAnalysisService.Scan(root, entries.Add, progress.Report, cancellationToken);
+                return new DiskScanRunResult(false, new DiskScanIndex(summary, entries), null);
+            }, cancellationToken).ConfigureAwait(false);
+        }
+
+        var job = new ElevatedCleanupJob(isEn, false, false, false, false, false, false, false,
+            DisabledTargetKeys: [], Action: "disk_scan", AnalysisRoot: root);
+        var run = await RunElevatedJobAsync<DiskScanSummary>(job, null, (prefix, payload) =>
+        {
+            if (prefix == "DAT")
+            {
+                var chunk = JsonSerializer.Deserialize<DiskScanEntry[]>(payload);
+                if (chunk is not { Length: > 0 and <= 256 }) throw new InvalidDataException("Invalid disk scan batch.");
+                entries.AddRange(chunk);
+            }
+            else if (prefix == "PRG")
+                progress.Report(JsonSerializer.Deserialize<DiskScanProgress>(payload));
+        }, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (run.Result != null && !string.Equals(root, run.Result.Root, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The worker scanned an unexpected path.");
+        return new DiskScanRunResult(run.ElevationCancelled,
+            run.Result == null ? null : new DiskScanIndex(run.Result, entries), run.ErrorMessage);
+    }
+
+    private static async Task<(bool ElevationCancelled, TResult? Result, string? ErrorMessage)> RunElevatedJobAsync<TResult>(
+        ElevatedCleanupJob job, Action<string>? logCallback, Action<string, string>? onScanFrame,
+        CancellationToken cancellationToken) where TResult : class
+    {
         string pipeName = $"CoreSpectre_Elev_{Guid.NewGuid():N}";
         bool isEn = job.IsEnglish;
 
@@ -1327,11 +1363,11 @@ public static partial class StorageService
                 WindowStyle = ProcessWindowStyle.Hidden
             };
 
-            using var proc = await Task.Run(() => Process.Start(psi), cancellationToken);
+            using var proc = await Task.Run(() => Process.Start(psi), cancellationToken).ConfigureAwait(false);
             if (proc == null)
             {
                 string msg = isEn ? "Could not start elevated worker process." : "Не удалось запустить фоновый процесс с правами администратора.";
-                return new ElevatedWorkerRunResult(false, null, msg);
+                return (false, null, msg);
             }
 
             using var workerWatchdogCts = new CancellationTokenSource(ElevatedWorkerInactivityTimeout);
@@ -1345,39 +1381,39 @@ public static partial class StorageService
                     Task connectTask = pipeServer.WaitForConnectionAsync(connectCts.Token);
                     try
                     {
-                        Task first = await Task.WhenAny(connectTask, exitMonitor);
-                        await first;
+                        Task first = await Task.WhenAny(connectTask, exitMonitor).ConfigureAwait(false);
+                        await first.ConfigureAwait(false);
                         if (!connectTask.IsCompletedSuccessfully)
-                            return new ElevatedWorkerRunResult(false, null, isEn
+                            return (false, null, isEn
                                 ? "Elevated worker exited before connecting."
                                 : "Повышенный процесс завершился до подключения.");
                     }
                     finally
                     {
                         connectCts.Cancel();
-                        await Task.WhenAll(connectTask, exitMonitor).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+                        await Task.WhenAll(connectTask, exitMonitor).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     }
                 }
 
-                await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(job) + "\n"), execCts.Token);
+                await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(job) + "\n"), execCts.Token).ConfigureAwait(false);
                 using var reader = new StreamReader(pipeServer, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
-                while (await reader.ReadLineAsync(execCts.Token) is { } frame)
+                while (await reader.ReadLineAsync(execCts.Token).ConfigureAwait(false) is { } frame)
                 {
                     workerWatchdogCts.CancelAfter(ElevatedWorkerInactivityTimeout);
 
-                    if (frame.StartsWith("LOG:", StringComparison.Ordinal))
+                    if (frame.Length < 4 || frame[3] != ':') continue;
+                    string prefix = frame[..3];
+                    string payload = Encoding.UTF8.GetString(Convert.FromBase64String(frame[4..]));
+                    switch (prefix)
                     {
-                        string logLine = Encoding.UTF8.GetString(Convert.FromBase64String(frame[4..]));
-                        logCallback(logLine);
-                    }
-                    else if (frame.StartsWith("RES:", StringComparison.Ordinal))
-                    {
-                        string resJson = Encoding.UTF8.GetString(Convert.FromBase64String(frame[4..]));
-                        if (JsonSerializer.Deserialize<CleanResult>(resJson) is { } result)
-                            return new ElevatedWorkerRunResult(false, result, null);
+                        case "LOG": logCallback?.Invoke(payload); break;
+                        case "ERR": return (false, null, payload);
+                        case "RES" when JsonSerializer.Deserialize<TResult>(payload) is { } result:
+                            return (false, result, null);
+                        case "DAT" or "PRG": onScanFrame?.Invoke(prefix, payload); break;
                     }
                 }
-                return new ElevatedWorkerRunResult(false, null, isEn
+                return (false, null, isEn
                     ? "Elevated worker disconnected without reporting a result."
                     : "Повышенный процесс отключился, не передав результат.");
             }
@@ -1386,30 +1422,30 @@ public static partial class StorageService
                 // EOF cancels the job, allowing the worker to restore any stopped service.
                 pipeServer.Dispose();
                 using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-                try { await proc.WaitForExitAsync(stopCts.Token); }
+                try { await proc.WaitForExitAsync(stopCts.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (stopCts.IsCancellationRequested)
                 {
-                    return new ElevatedWorkerRunResult(false, null, isEn
+                    return (false, null, isEn
                         ? "Stop requested; elevated worker exit has not been confirmed."
                         : "Отмена запрошена; завершение повышенного процесса не подтверждено.");
                 }
-                return new ElevatedWorkerRunResult(false, null, cancellationToken.IsCancellationRequested
+                return (false, null, cancellationToken.IsCancellationRequested
                     ? (isEn ? "Elevated operation cancelled by user." : "Операция с правами администратора отменена пользователем.")
                     : (isEn ? "Elevated worker timed out." : "Превышено время ожидания операции администратора."));
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            return new ElevatedWorkerRunResult(false, null, isEn ? "Elevated operation cancelled." : "Операция с правами администратора отменена.");
+            return (false, null, isEn ? "Elevated operation cancelled." : "Операция с правами администратора отменена.");
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
-            return new ElevatedWorkerRunResult(true, null, isEn ? "Administrator elevation cancelled." : "Предоставление прав администратора отменено.");
+            return (true, null, isEn ? "Administrator elevation cancelled." : "Предоставление прав администратора отменено.");
         }
         catch (Exception ex)
         {
             Logger.Error("Elevated worker failed", ex);
-            return new ElevatedWorkerRunResult(false, null, ex.Message);
+            return (false, null, ex.Message);
         }
     }
 
@@ -1430,7 +1466,7 @@ public static partial class StorageService
         var job = JsonSerializer.Deserialize<ElevatedCleanupJob>(jobJson);
         if (job == null || job.TempMinAgeDays is < 0 or > 90) return 4;
         string action = (job.Action ?? "").Trim().ToLowerInvariant();
-        if (action is not ("cleanup" or "standby" or "compact_on" or "compact_off")) return 4;
+        if (action is not ("cleanup" or "standby" or "compact_on" or "compact_off" or "disk_scan")) return 4;
 
         using var workCts = new CancellationTokenSource();
         using var monitorCts = new CancellationTokenSource();
@@ -1464,6 +1500,43 @@ public static partial class StorageService
         try
         {
             if (workCts.IsCancellationRequested) return 1;
+            if (action == "disk_scan")
+            {
+                if (!IsAdministrator() || string.IsNullOrWhiteSpace(job.AnalysisRoot))
+                {
+                    SendFrame("ERR", string.IsNullOrWhiteSpace(job.AnalysisRoot)
+                        ? (job.IsEnglish ? "No scan location was selected." : "Не выбран диск или папка для сканирования.")
+                        : (job.IsEnglish ? "Windows did not grant administrator access. Retry the scan and confirm the UAC request."
+                            : "Windows не предоставила права администратора. Повтори сканирование и подтверди запрос UAC."));
+                    return 4;
+                }
+                try
+                {
+                    var batch = new List<DiskScanEntry>(256);
+                    void FlushBatch()
+                    {
+                        if (batch.Count == 0) return;
+                        SendFrame("DAT", JsonSerializer.Serialize(batch));
+                        batch.Clear();
+                    }
+
+                    var summary = DiskAnalysisService.Scan(job.AnalysisRoot, entry =>
+                    {
+                        batch.Add(entry);
+                        if (batch.Count == 256) FlushBatch();
+                    }, progress => SendFrame("PRG", JsonSerializer.Serialize(progress)), workCts.Token);
+                    FlushBatch();
+                    SendFrame("RES", JsonSerializer.Serialize(summary));
+                    return workCts.IsCancellationRequested ? 1 : 0;
+                }
+                catch (OperationCanceledException) when (workCts.IsCancellationRequested) { return 1; }
+                catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                {
+                    SendFrame("ERR", ex.Message);
+                    return 1;
+                }
+            }
+
             CleanResult result;
             if (action == "standby")
             {
@@ -1552,44 +1625,6 @@ public static partial class StorageService
         return false;
     }
 
-    public static List<LargeDirectory> ScanLargeDirectories(string? driveLetter = null, int maxResults = 8, CancellationToken cancellationToken = default)
-    {
-        var results = new List<LargeDirectory>();
-        string drive = ValidateDriveLetter(driveLetter);
-        string root = $"{drive}:\\";
-
-        try
-        {
-            var rootDir = new DirectoryInfo(root);
-            foreach (var dir in rootDir.EnumerateDirectories())
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                if ((dir.Attributes & FileAttributes.System) != 0 && dir.Name.StartsWith("$", StringComparison.Ordinal))
-                    continue;
-
-                try
-                {
-                    long size = GetTopLevelSize(dir, cancellationToken);
-                    if (size > 50L * 1024 * 1024)
-                    {
-                        results.Add(new LargeDirectory(dir.FullName, size, FormatBytes(size)));
-                    }
-                }
-                catch
-                {
-                    // Skip inaccessible folders
-                }
-            }
-        }
-        catch
-        {
-            // Root enumeration failed
-        }
-
-        return results.OrderByDescending(x => x.SizeBytes).Take(maxResults).ToList();
-    }
-
     private static (long totalBytes, int fileCount) GetDirectorySizeSafe(string path, bool cleanableOnly = true,
         int minAgeDays = 0, CancellationToken cancellationToken = default)
     {
@@ -1613,10 +1648,12 @@ public static partial class StorageService
                 if (cancellationToken.IsCancellationRequested) break;
                 try
                 {
-                    if (IsProtectedSelfExtractionPath(file.FullName) || file.LastWriteTimeUtc > cutoffUtc)
+                    if (file.Name.Equals("CBS.log", StringComparison.OrdinalIgnoreCase) ||
+                        IsProtectedSelfExtractionPath(file.FullName) ||
+                        (minAgeDays > 0 && file.LastWriteTimeUtc > cutoffUtc))
                         continue;
 
-                    if (cleanableOnly && (file.Name.Equals("CBS.log", StringComparison.OrdinalIgnoreCase) || !CanDeleteFile(file)))
+                    if (cleanableOnly && !CanDeleteFile(file))
                         continue;
 
                     total += file.Length;
@@ -1634,125 +1671,6 @@ public static partial class StorageService
         }
 
         return (total, count);
-    }
-
-    private static long GetTopLevelSize(DirectoryInfo dir, CancellationToken cancellationToken, int maxFiles = 200_000)
-    {
-        long total = 0;
-        int inspected = 0;
-
-        try
-        {
-            var enumOpts = new EnumerationOptions
-            {
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = true,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            };
-            foreach (var file in dir.EnumerateFiles("*", enumOpts))
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                try
-                {
-                    total += file.Length;
-                    inspected++;
-                    if (inspected >= maxFiles) break;
-                }
-                catch
-                {
-                    // Skip locked
-                }
-            }
-        }
-        catch
-        {
-            // Subfolder access denied
-        }
-
-        return total;
-    }
-
-    public static List<LargeDirectory> ScanLargestFiles(string? driveLetter = null, long minBytes = 100L * 1024 * 1024,
-        int maxResults = 15, CancellationToken cancellationToken = default)
-    {
-        var list = new List<LargeDirectory>();
-        string drive = ValidateDriveLetter(driveLetter);
-        string root = $"{drive}:\\";
-
-        try
-        {
-            var enumOpts = new EnumerationOptions
-            {
-                IgnoreInaccessible = true,
-                RecurseSubdirectories = true,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            };
-            foreach (var f in new DirectoryInfo(root).EnumerateFiles("*", enumOpts))
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                try
-                {
-                    if (f.Length >= minBytes)
-                    {
-                        list.Add(new LargeDirectory(f.FullName, f.Length, FormatBytes(f.Length)));
-                    }
-                }
-                catch { }
-            }
-        }
-        catch { }
-
-        return list.OrderByDescending(x => x.SizeBytes).Take(maxResults).ToList();
-    }
-
-    public static List<LargeDirectory> FindBackupAndArchiveAudits(CancellationToken cancellationToken = default)
-    {
-        var audits = new List<LargeDirectory>();
-        var backupDirs = new[]
-        {
-            @"D:\.minecraft\backup",
-            @"D:\.minecraft\saves_backups",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft", "backup"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), ".minecraft", "saves_backups")
-        };
-
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var dir in backupDirs)
-        {
-            if (cancellationToken.IsCancellationRequested) return audits;
-            if (!Path.IsPathFullyQualified(dir) || !Directory.Exists(dir)) continue;
-            try
-            {
-                var di = new DirectoryInfo(dir);
-                string resolved = (di.Attributes & FileAttributes.ReparsePoint) != 0
-                    ? di.ResolveLinkTarget(true)?.FullName ?? dir
-                    : dir;
-                if (!seen.Add(resolved)) continue;
-                long sz = GetTopLevelSize(new DirectoryInfo(resolved), cancellationToken);
-                if (sz > 10L * 1024 * 1024)
-                    audits.Add(new LargeDirectory(resolved, sz, FormatBytes(sz), IsBackupNote: true));
-            }
-            catch { }
-        }
-
-        foreach (var d in DriveInfo.GetDrives().Where(x => x.IsReady && x.DriveType == DriveType.Fixed))
-        {
-            if (cancellationToken.IsCancellationRequested) break;
-            try
-            {
-                foreach (var zip in d.RootDirectory.EnumerateFiles("*.zip"))
-                {
-                    if (cancellationToken.IsCancellationRequested) break;
-                    if (zip.Length >= 50L * 1024 * 1024)
-                    {
-                        audits.Add(new LargeDirectory(zip.FullName, zip.Length, FormatBytes(zip.Length), IsBackupNote: true));
-                    }
-                }
-            }
-            catch { }
-        }
-
-        return audits.OrderByDescending(x => x.SizeBytes).ToList();
     }
 
     public static List<TargetFilePreview> PreviewTargetFiles(string key, int maxItems = 25)

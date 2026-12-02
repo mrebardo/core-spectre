@@ -31,10 +31,21 @@ public partial class MainWindow : Window
     private bool _isClosing;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource _automaticBoost = new();
+    private Task? _telemetryTask;
+    private TelemetrySnapshot? _lastSample;
+    private DiskInfo? _lastWatchedInfo;
+    private List<ActiveGameInfo> _lastActiveGames = new();
+    private string _lastCpuName = "";
+    private int _lastPhysCores;
+    private ExtendedMemoryInfo? _lastExtMem;
     private bool _mcXmxWarned = false;
     private DateTime _lastCpuAlertBalloon = DateTime.MinValue;
     private DateTime _lastRamAlertBalloon = DateTime.MinValue;
     private DateTime _lastDiskAlertBalloon = DateTime.MinValue;
+    private readonly SustainedThresholdTracker _cpuAlertTracker = new(TimeSpan.FromSeconds(10));
+    private readonly SustainedThresholdTracker _ramAlertTracker = new(TimeSpan.FromSeconds(10));
+    private readonly SustainedThresholdTracker _autoPurgeRamTracker = new(TimeSpan.FromSeconds(15));
+    private readonly SustainedThresholdTracker _autoPurgeCpuTracker = new(TimeSpan.FromSeconds(15));
 
     // Configurable runtime thresholds
     private double _telemetryIntervalSeconds = 1.0;
@@ -94,7 +105,7 @@ public partial class MainWindow : Window
             _trayService.OnRestoreRequested += RestoreFromTray;
             _trayService.OnToggleHudRequested += ToggleHudWindow;
             _trayService.OnToggleHudLockRequested += ToggleHudClickThrough;
-            _trayService.OnQuickPurgeRequested += () => _ = ExecuteRamPurgeAsync();
+            _trayService.OnQuickPurgeRequested += () => _ = ExecuteCombinedPurgeAsync();
             _trayService.OnExitRequested += ExitApplicationFromTray;
             _trayService.Initialize(_settings.EnableGlobalHotkeys);
         };
@@ -147,7 +158,7 @@ public partial class MainWindow : Window
         ViewOverview.OnDiskCClicked += () => OpenDriveExplorer(_watchedDriveLetter);
         ViewOverview.OnDiskDClicked += () => OpenSecondaryDriveExplorer();
         ViewOverview.OnDiskDropdownClicked += fe => ShowDiskDropdown(fe);
-        ViewOverview.OnQuickPurgeClicked += () => _ = ExecuteRamPurgeAsync();
+        ViewOverview.OnQuickPurgeClicked += () => _ = ExecuteCombinedPurgeAsync();
         ViewOverview.OnToggleHudClicked += () => ToggleHudWindow();
         ViewOverview.OnCleanJunkClicked += () => HighlightTab(2);
 
@@ -183,16 +194,22 @@ public partial class MainWindow : Window
         ViewSettings.OnCpuAlertChanged += val =>
         {
             _cpuAlertThreshold = val;
+            _cpuAlertTracker.Reset();
+            _autoPurgeCpuTracker.Reset();
             SaveCurrentUserSettings();
         };
         ViewSettings.OnRamAlertChanged += val =>
         {
             _ramAlertThreshold = val;
+            _ramAlertTracker.Reset();
+            _autoPurgeRamTracker.Reset();
             SaveCurrentUserSettings();
         };
         ViewSettings.OnAutoRamChanged += val =>
         {
             _autoRamPurgeEnabled = val;
+            _autoPurgeRamTracker.Reset();
+            _autoPurgeCpuTracker.Reset();
             SaveCurrentUserSettings();
             StatusFooterText.Text = val
                 ? (LocalizationService.IsEnglish ? "Auto-RAM purge enabled." : "Авто-сброс ОЗУ включен.")
@@ -281,12 +298,29 @@ public partial class MainWindow : Window
         ViewSettings.InitSettings(_settings, _isLightTheme);
     }
 
+    private static void DisposeWhenCompleted(CancellationTokenSource cts, Task? pendingTask)
+    {
+        if (pendingTask == null || pendingTask.IsCompleted)
+        {
+            cts.Dispose();
+            return;
+        }
+
+        _ = pendingTask.ContinueWith(
+            static (_, state) => ((CancellationTokenSource)state!).Dispose(),
+            cts,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private void SetAutomaticGamePriority(bool enabled)
     {
         if (_autoGamePriorityEnabled == enabled) return;
-        _automaticBoost.Cancel();
-        _automaticBoost.Dispose();
+        var previousCts = _automaticBoost;
+        previousCts.Cancel();
         _automaticBoost = new CancellationTokenSource();
+        DisposeWhenCompleted(previousCts, _telemetryTask);
         _autoGamePriorityEnabled = enabled;
         if (!enabled) GameBoostService.RestoreAllGamePriorities();
     }
@@ -359,27 +393,31 @@ public partial class MainWindow : Window
             bool autoBoostGames = _autoGamePriorityEnabled;
             var autoBoostToken = _automaticBoost.Token;
             bool checkMinecraft = !_mcXmxWarned;
+            bool isMainVisible = IsVisible && WindowState != WindowState.Minimized;
+            bool isHudVisible = _hudWindow is { IsVisible: true };
+            int activeTab = _currentTabIndex;
+            bool sampleSensors = isHudVisible || (isMainVisible && activeTab == 0);
+            bool sampleExtMem = isMainVisible && activeTab == 1;
+            bool scanGames = autoBoostGames || isMainVisible || isHudVisible;
 
-            var data = await Task.Run(() =>
+            var telemetryTask = Task.Run(() =>
             {
-                var procSamples = ProcessTrackerService.SampleProcesses(ProcessSortMode.Cpu);
-                var cpuByPid = new Dictionary<int, double>(procSamples.Count);
-                foreach (var p in procSamples)
-                {
-                    cpuByPid[p.Pid] = p.CpuPercent;
-                }
-
-                var activeGames = GameBoostService.GetActiveGames(!isEn, customGames, whitelist, cpuByPid);
+                var activeGames = scanGames
+                    ? GameBoostService.GetActiveGames(!isEn, customGames, whitelist)
+                    : new List<ActiveGameInfo>();
                 var knownGame = activeGames.Count > 0 ? (true, activeGames[0].DisplayName) : (false, string.Empty);
 
                 var sample = HardwareTelemetry.Sample(
-                    includeSensors: true,
+                    includeSensors: sampleSensors,
                     customGames: customGames,
                     excludedGames: whitelist,
                     knownActiveGame: knownGame);
 
-                var extMem = MemoryService.GetPerformanceDetails();
-                MemoryService.PruneExitedBackgroundProcesses();
+                var extMem = sampleExtMem ? MemoryService.GetPerformanceDetails() : null;
+                if (MemoryService.ActiveThrottledProcessCount > 0)
+                {
+                    MemoryService.PruneExitedBackgroundProcesses();
+                }
                 var watchedInfo = StorageService.GetDriveInfo(watchedLetter);
                 string cpuName = HardwareTelemetry.GetProcessorName();
                 int physCores = HardwareTelemetry.GetPhysicalCoreCount();
@@ -391,7 +429,7 @@ public partial class MainWindow : Window
                         GameBoostService.BoostGames(!isEn, customGames, whitelist, autoBoostToken);
                     }
                 }
-                else
+                else if (GameBoostService.HasBoostedProcesses)
                 {
                     GameBoostService.RestoreAllGamePriorities(autoBoostToken);
                 }
@@ -402,6 +440,8 @@ public partial class MainWindow : Window
                 string? minecraftWarning = checkedMinecraft ? GameBoostService.CheckMinecraftXmxWarning(sample.RamTotalBytes, isEn) : null;
                 return (sample, watchedInfo, activeGames, cpuName, physCores, extMem, checkedMinecraft, minecraftWarning);
             });
+            _telemetryTask = telemetryTask;
+            var data = await telemetryTask;
 
             if (_isClosing) return;
             if (watchedLetter != _watchedDriveLetter || isEn != LocalizationService.IsEnglish)
@@ -414,58 +454,42 @@ public partial class MainWindow : Window
             var watchedInfo = data.watchedInfo;
             var activeGames = data.activeGames;
 
+            _lastSample = sample;
+            _lastWatchedInfo = watchedInfo;
+            _lastActiveGames = activeGames;
+            _lastCpuName = data.cpuName;
+            _lastPhysCores = data.physCores;
+            if (data.extMem != null) _lastExtMem = data.extMem;
+
             double watchedTotalGb = watchedInfo?.TotalBytes / (1024.0 * 1024 * 1024) ?? 0;
             double watchedFreeGb = watchedInfo?.FreeBytes / (1024.0 * 1024 * 1024) ?? 0;
 
-            // Quick metrics header (tracks watched drive consistently)
-            QuickCpuText.Text = $"{sample.CpuLoadPercent:0}%";
-            QuickRamText.Text = sample.RamTotalBytes > 0 ? $"{sample.RamUsedPercent:0}%" : "N/A";
-            QuickDiskLabel.Text = isEn ? $"Drive {watchedLetter}: " : $"Диск {watchedLetter}: ";
-            QuickDiskText.Text = watchedTotalGb <= 0 ? "—" : isEn ? $"{watchedFreeGb:0.0} GB" : $"{watchedFreeGb:0.0} ГБ";
-            QuickDiskMetric.ToolTip = isEn
-                ? $"Open Drive {watchedLetter}: in Windows Explorer"
-                : $"Открыть диск {watchedLetter}: в Проводнике";
-
-            double ramUsedGb = sample.RamUsedBytes / (1024.0 * 1024 * 1024);
-            double ramTotalGb = sample.RamTotalBytes / (1024.0 * 1024 * 1024);
-
-            // Health determination & threshold tray alerts
-            string healthBadge = isEn ? "Healthy" : "В норме";
-            string recommendation = isEn ? "All systems operating nominally" : "Все системы работают стабильно";
             bool cpuHigh = sample.CpuLoadPercent >= _cpuAlertThreshold;
             bool ramHigh = sample.RamTotalBytes > 0 && sample.RamUsedPercent >= _ramAlertThreshold;
             bool diskLow = watchedTotalGb > 0 && watchedFreeGb < _diskCThresholdGb;
+            var nowUtc = DateTime.UtcNow;
 
-            if (cpuHigh || ramHigh)
-            {
-                healthBadge = isEn ? "Warning" : "Внимание";
-                recommendation = isEn ? "High system resource consumption" : "Высокая нагрузка на ресурсы";
-            }
-            else if (diskLow)
-            {
-                healthBadge = isEn ? "Low Space" : "Мало места";
-                recommendation = isEn
-                    ? $"Free space on {watchedLetter}: below threshold (< {_diskCThresholdGb:0.#} GB)"
-                    : $"На диске {watchedLetter}: осталось мало места (< {_diskCThresholdGb:0.#} ГБ)";
-            }
+            bool cpuSustainedAlert = _cpuAlertTracker.Evaluate(cpuHigh, nowUtc);
+            bool ramSustainedAlert = _ramAlertTracker.Evaluate(ramHigh, nowUtc);
+            bool ramSustainedPurge = _autoPurgeRamTracker.Evaluate(_autoRamPurgeEnabled && ramHigh, nowUtc);
+            bool cpuSustainedPurge = _autoPurgeCpuTracker.Evaluate(_autoRamPurgeEnabled && cpuHigh, nowUtc);
 
             if (_settings.EnableThresholdAlerts && _trayService != null)
             {
-                var nowUtc = DateTime.UtcNow;
-                if (cpuHigh && (nowUtc - _lastCpuAlertBalloon).TotalSeconds >= 120)
+                if (cpuSustainedAlert && (nowUtc - _lastCpuAlertBalloon).TotalSeconds >= 120)
                 {
                     _lastCpuAlertBalloon = nowUtc;
                     _trayService.ShowBalloon("CoreSpectre",
-                        isEn ? $"CPU load reached {sample.CpuLoadPercent:0}% (threshold {_cpuAlertThreshold:0}%)"
-                             : $"Нагрузка ЦП достигла {sample.CpuLoadPercent:0}% (порог {_cpuAlertThreshold:0}%)",
+                        isEn ? $"CPU load stayed above {_cpuAlertThreshold:0}% ({sample.CpuLoadPercent:0}%)"
+                             : $"Нагрузка ЦП держится выше {_cpuAlertThreshold:0}% ({sample.CpuLoadPercent:0}%)",
                         isWarning: true);
                 }
-                else if (ramHigh && (nowUtc - _lastRamAlertBalloon).TotalSeconds >= 120)
+                else if (ramSustainedAlert && (nowUtc - _lastRamAlertBalloon).TotalSeconds >= 120)
                 {
                     _lastRamAlertBalloon = nowUtc;
                     _trayService.ShowBalloon("CoreSpectre",
-                        isEn ? $"RAM usage reached {sample.RamUsedPercent:0}% (threshold {_ramAlertThreshold:0}%)"
-                             : $"Память заполнена на {sample.RamUsedPercent:0}% (порог {_ramAlertThreshold:0}%)",
+                        isEn ? $"RAM usage stayed above {_ramAlertThreshold:0}% ({sample.RamUsedPercent:0}%)"
+                             : $"Память заполнена выше {_ramAlertThreshold:0}% ({sample.RamUsedPercent:0}%)",
                         isWarning: true);
                 }
                 else if (diskLow && (nowUtc - _lastDiskAlertBalloon).TotalSeconds >= 120)
@@ -478,63 +502,11 @@ public partial class MainWindow : Window
                 }
             }
 
-            string gameBadge = activeGames.Count > 0 ? (isEn ? "Active" : "Активен") : (isEn ? "Waiting" : "В ожидании");
-            string gameDetail = activeGames.Count > 0
-                ? $"{activeGames[0].DisplayName} (PID: {activeGames[0].Pid})"
-                : (isEn ? "No games detected · Background monitoring active" : "Игры не обнаружены · Мониторинг активен");
-
-            if (activeGames.Count > 0)
+            ApplyCachedTelemetryToActiveTab();
+            if (_hudWindow is { IsVisible: true })
             {
-                GameModeDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "BrushTextPrimary");
-                GameModeText.Text = isEn ? "Active" : "Активен";
-                GameModeText.SetResourceReference(TextBlock.ForegroundProperty, "BrushTextPrimary");
-                GameModeIndicatorPanel.ToolTip = isEn
-                    ? $"Active game: {activeGames[0].DisplayName}"
-                    : $"Активная игра: {activeGames[0].DisplayName}";
+                _hudWindow.ApplySnapshot(sample);
             }
-            else
-            {
-                GameModeDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "BrushTextMuted");
-                GameModeText.Text = isEn ? "Waiting for games" : "Ожидание игр";
-                GameModeText.SetResourceReference(TextBlock.ForegroundProperty, "BrushTextSecondary");
-                GameModeIndicatorPanel.ToolTip = isEn ? "Open Game Mode" : "Открыть Игровой модуль";
-            }
-
-            ViewOverview.UpdateMetrics(
-                sample.CpuLoadPercent,
-                data.cpuName,
-                sample.RamUsedPercent,
-                ramUsedGb,
-                ramTotalGb,
-                watchedLetter,
-                watchedFreeGb,
-                watchedTotalGb,
-                sample.HasSecondaryDataDrive ? sample.DataDriveLetter : null,
-                sample.DiskDFreeGb,
-                sample.DiskDTotalGb,
-                gameBadge,
-                gameDetail,
-                healthBadge,
-                recommendation,
-                sample.CpuHistory,
-                sample.RamHistory,
-                sample.GpuLoadPercent,
-                sample.GpuTempCelsius
-            );
-
-            ViewPurge.UpdateMetrics(
-                ramUsedGb,
-                ramTotalGb,
-                sample.CpuLoadPercent,
-                data.cpuName,
-                data.physCores,
-                Environment.ProcessorCount,
-                data.extMem
-            );
-
-            ViewStorage.UpdateCapacity(watchedLetter, watchedFreeGb, watchedTotalGb);
-            ViewGames.UpdateActiveGames(activeGames);
-            _hudWindow?.ApplySnapshot(sample);
 
             if (data.checkedMinecraft)
             {
@@ -547,12 +519,13 @@ public partial class MainWindow : Window
                 }
             }
 
-            // Auto-RAM purge with 60s cooldown
-            if (_autoRamPurgeEnabled && sample.RamTotalBytes > 0 && sample.RamUsedPercent >= _ramAlertThreshold &&
+            // Auto-purge only after sustained threshold (>= 15s) with 60s cooldown
+            if (_autoRamPurgeEnabled &&
+                (ramSustainedPurge || cpuSustainedPurge) &&
                 (DateTime.Now - _lastAutoPurgeTime).TotalSeconds >= 60)
             {
                 _lastAutoPurgeTime = DateTime.Now;
-                _ = ExecuteRamPurgeAsync(isAutomatic: true);
+                _ = ExecuteCombinedPurgeAsync(isAutomatic: true, purgeRam: ramSustainedPurge, throttleCpu: true);
             }
         }
         catch (Exception ex)
@@ -562,6 +535,115 @@ public partial class MainWindow : Window
         finally
         {
             _isSamplingTelemetry = false;
+        }
+    }
+
+    private void ApplyCachedTelemetryToActiveTab()
+    {
+        if (_isClosing || !IsVisible || WindowState == WindowState.Minimized || _lastSample == null)
+            return;
+
+        var sample = _lastSample;
+        var watchedInfo = _lastWatchedInfo;
+        var activeGames = _lastActiveGames;
+        bool isEn = LocalizationService.IsEnglish;
+        string watchedLetter = _watchedDriveLetter;
+
+        double watchedTotalGb = watchedInfo?.TotalBytes / (1024.0 * 1024 * 1024) ?? 0;
+        double watchedFreeGb = watchedInfo?.FreeBytes / (1024.0 * 1024 * 1024) ?? 0;
+        double ramUsedGb = sample.RamUsedBytes / (1024.0 * 1024 * 1024);
+        double ramTotalGb = sample.RamTotalBytes / (1024.0 * 1024 * 1024);
+
+        QuickCpuText.Text = $"{sample.CpuLoadPercent:0}%";
+        QuickRamText.Text = sample.RamTotalBytes > 0 ? $"{sample.RamUsedPercent:0}%" : "N/A";
+        QuickDiskLabel.Text = isEn ? $"Drive {watchedLetter}: " : $"Диск {watchedLetter}: ";
+        QuickDiskText.Text = watchedTotalGb <= 0 ? "—" : isEn ? $"{watchedFreeGb:0.0} GB" : $"{watchedFreeGb:0.0} ГБ";
+        QuickDiskMetric.ToolTip = isEn
+            ? $"Open Drive {watchedLetter}: in Windows Explorer"
+            : $"Открыть диск {watchedLetter}: в Проводнике";
+
+        if (activeGames.Count > 0)
+        {
+            GameModeDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "BrushTextPrimary");
+            GameModeText.Text = isEn ? "Active" : "Активен";
+            GameModeText.SetResourceReference(TextBlock.ForegroundProperty, "BrushTextPrimary");
+            GameModeIndicatorPanel.ToolTip = isEn
+                ? $"Active game: {activeGames[0].DisplayName}"
+                : $"Активная игра: {activeGames[0].DisplayName}";
+        }
+        else
+        {
+            GameModeDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "BrushTextMuted");
+            GameModeText.Text = isEn ? "Waiting for games" : "Ожидание игр";
+            GameModeText.SetResourceReference(TextBlock.ForegroundProperty, "BrushTextSecondary");
+            GameModeIndicatorPanel.ToolTip = isEn ? "Open Game Mode" : "Открыть Игровой модуль";
+        }
+
+        switch (_currentTabIndex)
+        {
+            case 0:
+            {
+                bool cpuHigh = sample.CpuLoadPercent >= _cpuAlertThreshold;
+                bool ramHigh = sample.RamTotalBytes > 0 && sample.RamUsedPercent >= _ramAlertThreshold;
+                bool diskLow = watchedTotalGb > 0 && watchedFreeGb < _diskCThresholdGb;
+                string healthBadge = isEn ? "Healthy" : "В норме";
+                string recommendation = isEn ? "All systems operating nominally" : "Все системы работают стабильно";
+                if (cpuHigh || ramHigh)
+                {
+                    healthBadge = isEn ? "Warning" : "Внимание";
+                    recommendation = isEn ? "High system resource consumption" : "Высокая нагрузка на ресурсы";
+                }
+                else if (diskLow)
+                {
+                    healthBadge = isEn ? "Low Space" : "Мало места";
+                    recommendation = isEn
+                        ? $"Free space on {watchedLetter}: below threshold (< {_diskCThresholdGb:0.#} GB)"
+                        : $"На диске {watchedLetter}: осталось мало места (< {_diskCThresholdGb:0.#} ГБ)";
+                }
+
+                string gameBadge = activeGames.Count > 0 ? (isEn ? "Active" : "Активен") : (isEn ? "Waiting" : "В ожидании");
+                string gameDetail = activeGames.Count > 0
+                    ? $"{activeGames[0].DisplayName} (PID: {activeGames[0].Pid})"
+                    : (isEn ? "No games detected · Background monitoring active" : "Игры не обнаружены · Мониторинг активен");
+
+                ViewOverview.UpdateMetrics(
+                    sample.CpuLoadPercent,
+                    _lastCpuName,
+                    sample.RamUsedPercent,
+                    ramUsedGb,
+                    ramTotalGb,
+                    watchedLetter,
+                    watchedFreeGb,
+                    watchedTotalGb,
+                    sample.HasSecondaryDataDrive ? sample.DataDriveLetter : null,
+                    sample.DiskDFreeGb,
+                    sample.DiskDTotalGb,
+                    gameBadge,
+                    gameDetail,
+                    healthBadge,
+                    recommendation,
+                    sample.CpuHistory,
+                    sample.RamHistory,
+                    sample.GpuLoadPercent,
+                    sample.GpuTempCelsius);
+                break;
+            }
+            case 1:
+                ViewPurge.UpdateMetrics(
+                    ramUsedGb,
+                    ramTotalGb,
+                    sample.CpuLoadPercent,
+                    _lastCpuName,
+                    _lastPhysCores,
+                    Environment.ProcessorCount,
+                    _lastExtMem);
+                break;
+            case 2:
+                ViewStorage.UpdateCapacity(watchedLetter, watchedFreeGb, watchedTotalGb);
+                break;
+            case 3:
+                ViewGames.UpdateActiveGames(activeGames);
+                break;
         }
     }
 
@@ -782,92 +864,66 @@ public partial class MainWindow : Window
         _hudWindow?.ToggleClickThrough();
     }
 
-    private void ExecuteQuickPurge()
-    {
-        if (ViewPurge.IsCpuPurgeMode)
-            _ = ExecuteCpuOptimization();
-        else
-            _ = ExecuteRamPurgeAsync();
-    }
+    private void ExecuteQuickPurge() => _ = ExecuteCombinedPurgeAsync();
 
-    private async Task ExecuteRamPurgeAsync(bool isAutomatic = false)
+    private async Task ExecuteCombinedPurgeAsync(bool isAutomatic = false, bool purgeRam = true, bool throttleCpu = true)
     {
         if (_isClosing || _ramCooldownRemaining > 0 || _isRamPurging || _isCpuOptimizing) return;
         _isRamPurging = true;
+        _isCpuOptimizing = true;
 
         bool isEn = LocalizationService.IsEnglish;
-        StatusFooterText.Text = isEn ? "Trimming process working sets..." : "Выполняется сброс рабочих наборов процессов...";
+        StatusFooterText.Text = isEn ? "Optimizing RAM and CPU background load..." : "Очистка ОЗУ и оптимизация нагрузки ЦП...";
 
         try
         {
             var whitelist = _settings.ProcessWhitelist?.ToList() ?? new List<string>();
-            var res = await Task.Run(() => MemoryService.PurgeMemory(whitelist));
-            if (_isClosing) return;
-            string freedStr = StorageService.FormatBytes(res.BytesFreed);
-            string nowTime = DateTime.Now.ToString("HH:mm:ss");
-
-            string logMsg = isEn
-                ? $"[{nowTime}] Purged: {freedStr} physical RAM ({res.ProcessesOptimized} processes optimized). Was: {res.UsedPercentBefore:0}%, now: {res.UsedPercentAfter:0}%."
-                : $"[{nowTime}] Очищено: {freedStr} физической памяти ({res.ProcessesOptimized} процессов оптимизировано). Было: {res.UsedPercentBefore:0}%, стало: {res.UsedPercentAfter:0}%.";
-
-            ViewPurge.Log(logMsg);
-            StatusFooterText.Text = isAutomatic
-                ? (isEn ? $"[Auto-Purge] {freedStr} RAM freed." : $"[Авто-сброс] Освобождено {freedStr} RAM.")
-                : (isEn ? $"Cleanup completed. Freed {freedStr} RAM." : $"Очистка завершена. Высвобождено {freedStr} RAM.");
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Ram purge failed", ex);
-            StatusFooterText.Text = isEn ? "Memory purge failed." : "Ошибка при очистке памяти.";
-        }
-        finally
-        {
-            _isRamPurging = false;
-            UpdateTelemetry();
-            if (!_isClosing) StartRamCooldown(3);
-        }
-    }
-
-    private async Task ExecuteCpuOptimization()
-    {
-        if (_isClosing || _ramCooldownRemaining > 0 || _isCpuOptimizing || _isRamPurging) return;
-        _isCpuOptimizing = true;
-
-        bool isEn = LocalizationService.IsEnglish;
-        StatusFooterText.Text = isEn ? "Optimizing CPU thread scheduling and background load..." : "Оптимизация очередей ЦП и фоновой нагрузки...";
-
-        try
-        {
-            var whitelist = _settings.ProcessWhitelist.ToArray();
+            var whitelistArray = whitelist.ToArray();
             var ct = _lifetime.Token;
-            var (cpuBefore, cpuAfter, optimizedCount) = await Task.Run(async () =>
+            var (res, cpuBefore, cpuAfter, optimizedCount) = await Task.Run(async () =>
             {
                 ct.ThrowIfCancellationRequested();
+                PurgeResult? memResult = purgeRam ? MemoryService.PurgeMemory(whitelist) : null;
                 double before = HardwareTelemetry.Sample(includeSensors: false).CpuLoadPercent;
-                int count = MemoryService.OptimizeBackgroundProcesses(whitelist, ct);
-                await Task.Delay(500, ct);
+                int count = throttleCpu ? MemoryService.OptimizeBackgroundProcesses(whitelistArray, ct) : 0;
+                await Task.Delay(300, ct);
                 HardwareTelemetry.Sample(includeSensors: false);
-                await Task.Delay(800, ct);
+                await Task.Delay(500, ct);
                 double after = HardwareTelemetry.Sample(includeSensors: false).CpuLoadPercent;
-                return (before, after, count);
+                return (memResult, before, after, count);
             }, ct);
             if (_isClosing) return;
 
             string nowTime = DateTime.Now.ToString("HH:mm:ss");
-            string status = (cpuAfter < cpuBefore)
+            string freedStr = res != null ? StorageService.FormatBytes(res.BytesFreed) : "0 B";
+            if (res != null)
+            {
+                string ramLog = isEn
+                    ? $"[{nowTime}] Purged: {freedStr} physical RAM ({res.ProcessesOptimized} processes optimized). Was: {res.UsedPercentBefore:0}%, now: {res.UsedPercentAfter:0}%."
+                    : $"[{nowTime}] Очищено: {freedStr} физической памяти ({res.ProcessesOptimized} процессов оптимизировано). Было: {res.UsedPercentBefore:0}%, стало: {res.UsedPercentAfter:0}%.";
+                ViewPurge.Log(ramLog);
+            }
+
+            string cpuLog = (cpuAfter < cpuBefore)
                 ? (isEn ? $"CPU optimized: {cpuBefore:0}% -> {cpuAfter:0}% ({optimizedCount} background utilities normalized)" : $"ЦП оптимизирован: {cpuBefore:0}% -> {cpuAfter:0}% ({optimizedCount} фоновых служб нормализовано)")
                 : (isEn ? $"Background processes throttled: {optimizedCount} (CPU: {cpuAfter:0}%)" : $"Фоновые процессы ограничены: {optimizedCount} (ЦП: {cpuAfter:0}%)");
 
-            ViewPurge.Log($"[{nowTime}] {status}");
-            StatusFooterText.Text = status;
+            ViewPurge.Log($"[{nowTime}] {cpuLog}");
+            StatusFooterText.Text = isAutomatic
+                ? (res != null
+                    ? (isEn ? $"[Auto-Purge] {freedStr} RAM freed · CPU {cpuAfter:0}% ({optimizedCount} throttled)." : $"[Авто-очистка] ОЗУ: {freedStr} · ЦП: {cpuAfter:0}% (ограничено: {optimizedCount}).")
+                    : (isEn ? $"[Auto-Purge] CPU {cpuAfter:0}% ({optimizedCount} throttled)." : $"[Авто-очистка] ЦП: {cpuAfter:0}% (ограничено: {optimizedCount})."))
+                : (isEn ? $"Purged {freedStr} RAM · {cpuLog}" : $"Очищено {freedStr} RAM · {cpuLog}");
         }
         catch (OperationCanceledException) when (_isClosing) { }
         catch (Exception ex)
         {
-            Logger.Error("CPU optimization error", ex);
+            Logger.Error("Combined RAM/CPU purge failed", ex);
+            StatusFooterText.Text = isEn ? "RAM/CPU optimization failed." : "Ошибка при очистке ОЗУ/ЦП.";
         }
         finally
         {
+            _isRamPurging = false;
             _isCpuOptimizing = false;
             ViewPurge.UpdateVisuals();
             UpdateTelemetry();
@@ -1770,7 +1826,12 @@ public partial class MainWindow : Window
         ViewGames.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         ViewSettings.Visibility = index == 4 ? Visibility.Visible : Visibility.Collapsed;
 
-        if (index == 2 && (DateTime.UtcNow - ViewStorage.LastScanUtc).TotalSeconds >= 10)
+        ApplyCachedTelemetryToActiveTab();
+        if (index is 0 or 1)
+        {
+            UpdateTelemetry();
+        }
+        else if (index == 2 && (DateTime.UtcNow - ViewStorage.LastScanUtc).TotalSeconds >= 10)
         {
             _ = ViewStorage.ScanJunkAsync(showLog: false, isManualClick: false, isBackground: true);
         }
@@ -2029,11 +2090,23 @@ public partial class MainWindow : Window
     private void BtnMaximize_Click(object sender, RoutedEventArgs e) => ToggleFullscreen();
     private void BtnClose_Click(object sender, RoutedEventArgs e) => Close();
 
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        if (!_isClosing && WindowState != WindowState.Minimized && IsVisible)
+        {
+            ApplyCachedTelemetryToActiveTab();
+            UpdateTelemetry();
+        }
+    }
+
     private void RestoreFromTray()
     {
         Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
+        ApplyCachedTelemetryToActiveTab();
+        UpdateTelemetry();
     }
 
     private void ExitApplicationFromTray() => Close();
@@ -2082,11 +2155,12 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosing = true;
         SettingsPersistenceService.OnSettingsError -= HandleSettingsError;
         _automaticBoost.Cancel();
         _lifetime.Cancel();
-        _automaticBoost.Dispose();
-        _lifetime.Dispose();
+        DisposeWhenCompleted(_automaticBoost, _telemetryTask);
+        DisposeWhenCompleted(_lifetime, _telemetryTask);
         SaveCurrentUserSettings();
         GameBoostService.RestoreAllGamePriorities();
         MemoryService.RestoreBackgroundProcesses();
@@ -2094,11 +2168,13 @@ public partial class MainWindow : Window
         _clockTimer.Stop();
         _ramCooldownTimer?.Stop();
         ViewStorage.StopAutoScan();
+        HardwareTelemetry.DisposeCounters();
         _trayService?.Dispose();
         _trayService = null;
-        if (_hudWindow != null && _hudWindow.IsLoaded)
+        if (_hudWindow != null)
         {
-            _hudWindow.Close();
+            try { _hudWindow.Close(); } catch { }
+            _hudWindow = null;
         }
         base.OnClosed(e);
     }

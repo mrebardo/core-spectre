@@ -18,6 +18,8 @@ public static class Logger
     private static readonly string _appLogFile;
     private static readonly string _crashLogFile;
     private const long MaxLogSizeBytes = 1024 * 1024; // 1 MB
+    private static long _appLogBytes = -1;
+    private static long _crashLogBytes = -1;
 
     static Logger()
     {
@@ -55,9 +57,10 @@ public static class Logger
         {
             try
             {
-                RotateIfNeeded(_appLogFile);
+                RotateIfNeeded(_appLogFile, ref _appLogBytes);
                 string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level.ToString().ToUpperInvariant(),-7}] [T{Environment.CurrentManagedThreadId}] {message}{Environment.NewLine}";
                 File.AppendAllText(_appLogFile, entry);
+                _appLogBytes += System.Text.Encoding.UTF8.GetByteCount(entry);
             }
             catch
             {
@@ -72,7 +75,7 @@ public static class Logger
         {
             try
             {
-                RotateIfNeeded(_crashLogFile);
+                RotateIfNeeded(_crashLogFile, ref _crashLogBytes);
                 var sb = new System.Text.StringBuilder();
                 sb.AppendLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] CRASH: {message}");
                 var cur = ex;
@@ -87,20 +90,26 @@ public static class Logger
                     depth++;
                 }
                 sb.AppendLine();
-                File.AppendAllText(_crashLogFile, sb.ToString());
+                string payload = sb.ToString();
+                File.AppendAllText(_crashLogFile, payload);
+                _crashLogBytes += System.Text.Encoding.UTF8.GetByteCount(payload);
             }
             catch { }
         }
     }
 
-    private static void RotateIfNeeded(string filePath)
+    private static void RotateIfNeeded(string filePath, ref long trackedBytes)
     {
         try
         {
-            if (File.Exists(filePath))
+            if (trackedBytes < 0)
             {
-                var fi = new FileInfo(filePath);
-                if (fi.Length >= MaxLogSizeBytes)
+                trackedBytes = File.Exists(filePath) ? new FileInfo(filePath).Length : 0;
+            }
+
+            if (trackedBytes >= MaxLogSizeBytes)
+            {
+                if (File.Exists(filePath))
                 {
                     string oldPath = filePath + ".old";
                     if (File.Exists(oldPath))
@@ -109,6 +118,7 @@ public static class Logger
                     }
                     File.Move(filePath, oldPath);
                 }
+                trackedBytes = 0;
             }
         }
         catch { }

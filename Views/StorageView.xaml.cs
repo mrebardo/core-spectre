@@ -1,13 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Diagnostics;
-using System.IO;
-using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Text;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -38,12 +33,10 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
     private readonly CancellationTokenSource _compactLifetime = new();
     private Task<bool?>? _compactQuery;
     private bool _stopped;
-    private int _analyzerViewMode = 0; // 0 = Targets, 1 = Large Folders, 2 = Large Files & Backups
     private int _storageCooldownRemaining = 0;
     private DispatcherTimer? _storageCooldownTimer;
     private readonly DispatcherTimer _autoScanTimer;
     private CancellationTokenSource? _cleanupCts;
-    private CancellationTokenSource? _analyzerCts;
     private DateTime _lastScanUtc = DateTime.MinValue;
     private string _watchedDriveLetter = "C";
     private string _currentSortMode = "SizeDesc";
@@ -115,12 +108,16 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         SyncCompactOsControls();
         _settings = SettingsPersistenceService.Load();
         _currentSortMode = _settings.StorageSortMode ?? "SizeDesc";
+        DiskAnalyzer.CanStartScan = () => !_stopped && !_isStorageOperationRunning && !_isCompactOsPromptOpen && CanExecuteCompactOs;
+        DiskAnalyzer.OnStatusChanged += msg => OnStatusChanged?.Invoke(msg);
+        DiskAnalyzer.SetDefaultDrive(_settings.WatchedDriveLetter);
         UpdateSortButtonText();
+        UpdateTempAgeText();
 
-        _autoScanTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _autoScanTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
         _autoScanTimer.Tick += async (s, e) =>
         {
-            if (IsVisible && !_isStorageOperationRunning && !_isScanningTargets && _analyzerViewMode == 0)
+            if (IsVisible && !_isStorageOperationRunning && !_isScanningTargets && !ShowingAnalyzer && !DiskAnalyzer.IsScanning)
             {
                 await ScanJunkAsync(showLog: false, isManualClick: false, isBackground: true);
             }
@@ -142,7 +139,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         _autoScanTimer.Stop();
         _storageCooldownTimer?.Stop();
         _cleanupCts?.Cancel();
-        _analyzerCts?.Cancel();
+        DiskAnalyzer.Stop();
         _compactLifetime.Cancel();
         _compactLifetime.Dispose();
     }
@@ -152,7 +149,9 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         _settings = settings;
         _saveSettingsCallback = saveCallback;
         _currentSortMode = settings.StorageSortMode ?? "SizeDesc";
+        DiskAnalyzer.SetDefaultDrive(settings.WatchedDriveLetter);
         UpdateSortButtonText();
+        UpdateTempAgeText();
         RefreshSelectionStates();
     }
 
@@ -175,6 +174,20 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         };
     }
 
+    private void UpdateTempAgeText()
+    {
+        int days = _settings.TempMinAgeDays;
+        TxtTempAgeFilter.Text = days == 0 ? L("Temp: All", "Temp: Все") : L($"Temp: >{days}d", $"Temp: >{days}д");
+    }
+
+    private void BtnTempAgeFilter_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.TempMinAgeDays = _settings.TempMinAgeDays switch { 0 => 3, 3 => 7, _ => 0 };
+        PersistSettings();
+        UpdateTempAgeText();
+        _ = ScanJunkAsync(showLog: false);
+    }
+
     public void ApplyLanguage(string language)
     {
         bool isEn = language == "EN";
@@ -186,34 +199,19 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         StorageTabHeading.Text = isEn ? $"Storage & System Cleanup ({_watchedDriveLetter}:)" : $"Хранилище и системная очистка ({_watchedDriveLetter}:)";
         StorageTabSub.Text = LocalizationService.Get("Storage.Subtitle");
         StorageGaugeTitle.Text = isEn ? $"Storage Capacity ({_watchedDriveLetter}:):" : $"Емкость накопителя ({_watchedDriveLetter}:):";
-        CleanTargetsTitle.Text = _analyzerViewMode switch
-        {
-            1 => isEn ? $"LARGE FOLDERS ON {_watchedDriveLetter}: (>50 MB)" : $"КРУПНЫЕ ПАПКИ НА {_watchedDriveLetter}: (>50 МБ)",
-            2 => isEn ? $"LARGEST FILES (>100 MB) & BACKUPS" : $"КРУПНЫЕ ФАЙЛЫ (>100 МБ) И БЭКАПЫ",
-            _ => LocalizationService.Get("Storage.Targets")
-        };
+        CleanTargetsTitle.Text = LocalizationService.Get("Storage.Targets");
         BtnScanJunkText.Text = LocalizationService.Get("Storage.ScanBtn");
         BtnCleanSystemText.Text = _isStorageOperationRunning ? (isEn ? "Cleaning..." : "Очистка...")
             : _storageCooldownRemaining > 0 ? (isEn ? $"Cooldown ({_storageCooldownRemaining}s)" : $"Ожидание ({_storageCooldownRemaining} сек)")
             : LocalizationService.Get("Storage.CleanBtn");
         BtnStorageDiskDropdown.ToolTip = isEn ? "Select Drive" : "Выбрать диск";
         BtnTempAgeFilter.ToolTip = isEn ? "Only delete Temp files older than N days" : "Удалять только временные файлы старше N дней";
-        BtnLargeFoldersMode.ToolTip = isEn ? "Analyze large folders, files and backups" : "Анализировать крупные папки, файлы и бэкапы";
         BtnSortTargets.ToolTip = isEn ? "Sort Targets" : "Сортировать цели";
         BtnCancelCleanupText.Text = isEn ? "Cancel" : "Отмена";
         BtnRollbackSystemText.Text = LocalizationService.Get("Storage.RollbackBtn");
-        TxtLargeFoldersMode.Text = _analyzerViewMode switch
-        {
-            1 => isEn ? "Files & Backups" : "Файлы и бэкапы",
-            2 => isEn ? "Cleanup Targets" : "Цели очистки",
-            _ => isEn ? "Analyze Disk" : "Анализ диска"
-        };
-        TxtTempAgeFilter.Text = _settings.TempMinAgeDays switch
-        {
-            3 => isEn ? "Temp: >3d" : "Temp: >3д",
-            7 => isEn ? "Temp: >7d" : "Temp: >7д",
-            _ => isEn ? "Temp: All" : "Temp: Все"
-        };
+        UpdateTempAgeText();
+        UpdateStorageSectionLabels();
+        DiskAnalyzer.ApplyLanguage();
         StorageLogTitle.Text = LocalizationService.Get("Storage.ConsoleTitle");
 
         if (StorageLogFooter.Text == "Ready" || StorageLogFooter.Text == "Готов к работе")
@@ -231,7 +229,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         if (_watchedDriveLetter != letter)
         {
             _watchedDriveLetter = letter;
-            if (_analyzerViewMode != 0) _ = RefreshAnalyzerAsync();
+            DiskAnalyzer.SetDefaultDrive(letter);
         }
         bool isEn = LocalizationService.IsEnglish;
 
@@ -303,7 +301,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
             {
                 isEn = LocalizationService.IsEnglish;
                 bool scanInEnglish = isEn;
-                targets = await Task.Run(() => StorageService.ScanTempLocations(scanInEnglish, settingsSnapshot));
+                targets = await Task.Run(() => StorageService.ScanTempLocations(scanInEnglish, settingsSnapshot, _compactLifetime.Token));
                 if (_stopped) return;
             } while (isEn != LocalizationService.IsEnglish);
 
@@ -418,89 +416,30 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         return null;
     }
 
-    private void BtnLargeFoldersMode_Click(object sender, RoutedEventArgs e)
-    {
-        _analyzerViewMode = (_analyzerViewMode + 1) % 3;
-        _ = RefreshAnalyzerAsync();
-    }
-
-    private async Task RefreshAnalyzerAsync()
-    {
-        _analyzerCts?.Cancel();
-        if (_stopped) return;
-
-        int expectedMode = _analyzerViewMode;
-        bool analyzing = expectedMode != 0;
-        CleanTargetsList.Visibility = analyzing ? Visibility.Collapsed : Visibility.Visible;
-        LargeFoldersList.Visibility = analyzing ? Visibility.Visible : Visibility.Collapsed;
-        BtnSortTargets.Visibility = analyzing ? Visibility.Collapsed : Visibility.Visible;
-        LargeFoldersList.ItemsSource = null;
-        ApplyLanguage(LocalizationService.CurrentLanguage);
-        if (!analyzing) return;
-
-        using var cts = new CancellationTokenSource();
-        _analyzerCts = cts;
-        var ct = cts.Token;
-        string drive = _watchedDriveLetter;
-        try
-        {
-            OnStatusChanged?.Invoke(LocalizationService.IsEnglish ? $"Analyzing drive {drive}:..." : $"Анализ диска {drive}:...");
-            var items = await Task.Run(() =>
-            {
-                if (expectedMode == 1) return StorageService.ScanLargeDirectories(drive, 12, ct);
-                var combined = StorageService.FindBackupAndArchiveAudits(ct);
-                combined.AddRange(StorageService.ScanLargestFiles(drive, 100L * 1024 * 1024, 15, ct));
-                return combined.DistinctBy(x => x.Path).OrderByDescending(x => x.SizeBytes).ToList();
-            }, ct);
-            ct.ThrowIfCancellationRequested();
-            LargeFoldersList.ItemsSource = items;
-            bool isEn = LocalizationService.IsEnglish;
-            OnStatusChanged?.Invoke(expectedMode == 1
-                ? (isEn ? $"Found {items.Count} directories > 50 MB on {drive}:." : $"Каталогов > 50 МБ на диске {drive}: найдено {items.Count}.")
-                : (isEn ? $"Found {items.Count} large files / backups." : $"Найдено крупных файлов и бэкапов: {items.Count}."));
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception ex)
-        {
-            Logger.Error("Disk analysis failed", ex);
-            if (!ct.IsCancellationRequested)
-                OnStatusChanged?.Invoke(LocalizationService.IsEnglish ? "Disk analysis failed." : "Ошибка анализа диска.");
-        }
-        finally
-        {
-            if (ReferenceEquals(_analyzerCts, cts)) _analyzerCts = null;
-        }
-    }
-
-    private void BtnTempAgeFilter_Click(object sender, RoutedEventArgs e)
-    {
-        _settings.TempMinAgeDays = _settings.TempMinAgeDays switch
-        {
-            0 => 3,
-            3 => 7,
-            _ => 0
-        };
-        PersistSettings();
-        ApplyLanguage(LocalizationService.CurrentLanguage);
-        _ = ScanJunkAsync(showLog: false);
-    }
-
     private async void TargetCardInfo_MouseLeftButtonUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
-        if (sender is FrameworkElement fe && fe.Tag is string key && !string.IsNullOrEmpty(key))
+        try
         {
-            bool isEn = LocalizationService.IsEnglish;
-            var previews = await Task.Run(() => StorageService.PreviewTargetFiles(key, 10));
-            if (previews.Count == 0)
+            if (sender is FrameworkElement fe && fe.Tag is string key && !string.IsNullOrEmpty(key))
             {
-                LogStorage(isEn ? $"[Preview] '{key}': no cleanable files found." : $"[Предпросмотр] '{key}': файлы не найдены.");
-                return;
+                bool isEn = LocalizationService.IsEnglish;
+                var previews = await Task.Run(() => StorageService.PreviewTargetFiles(key, 10));
+                if (_stopped) return;
+                if (previews.Count == 0)
+                {
+                    LogStorage(isEn ? $"[Preview] '{key}': no cleanable files found." : $"[Предпросмотр] '{key}': файлы не найдены.");
+                    return;
+                }
+                LogStorage(isEn ? $"[Preview] Top files in '{key}':" : $"[Предпросмотр] Крупные файлы в '{key}':");
+                foreach (var p in previews)
+                {
+                    LogStorage($"    • {p.Name} ({p.FormattedSize}, {p.LastModified})");
+                }
             }
-            LogStorage(isEn ? $"[Preview] Top files in '{key}':" : $"[Предпросмотр] Крупные файлы в '{key}':");
-            foreach (var p in previews)
-            {
-                LogStorage($"    • {p.Name} ({p.FormattedSize}, {p.LastModified})");
-            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Target preview failed: {ex.Message}");
         }
     }
 
@@ -530,6 +469,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
     private async void BtnCompactOs_Click(object sender, RoutedEventArgs e)
     {
         if (_stopped || !CanExecuteCompactOs || _isCompactOsPromptOpen || _isStorageOperationRunning) return;
+        if (ReportBusyAnalyzer()) return;
         _isCompactOsPromptOpen = true;
         bool enteredTransition = false;
 
@@ -625,26 +565,6 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
                 }
             }
             _isCompactOsPromptOpen = false;
-        }
-    }
-
-    private void BtnOpenLargeFolder_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.Tag is string folder)
-        {
-            try
-            {
-                string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-                if (Directory.Exists(folder))
-                {
-                    using var process = Process.Start(new ProcessStartInfo(explorer, $"\"{Path.GetFullPath(folder)}\"") { UseShellExecute = true });
-                }
-                else if (File.Exists(folder))
-                {
-                    using var process = Process.Start(new ProcessStartInfo(explorer, $"/select,\"{Path.GetFullPath(folder)}\"") { UseShellExecute = true });
-                }
-            }
-            catch (Exception ex) { Logger.Warn($"Open large folder error: {ex.Message}"); }
         }
     }
 
@@ -809,6 +729,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
     private async void BtnCleanSystem_Click(object sender, RoutedEventArgs e)
     {
         if (_stopped || _isStorageOperationRunning || _isCompactOsPromptOpen || !CanExecuteCompactOs || _storageCooldownRemaining > 0) return;
+        if (ReportBusyAnalyzer()) return;
 
         bool isEn = LocalizationService.IsEnglish;
         _isStorageOperationRunning = true;

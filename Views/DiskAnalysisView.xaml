@@ -1,0 +1,156 @@
+<UserControl x:Class="CoreSpectre.Views.DiskAnalysisView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" PreviewKeyDown="Analyzer_PreviewKeyDown">
+    <UserControl.Resources>
+        <Style x:Key="DiskColumnHeader" TargetType="DataGridColumnHeader">
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextSecondary}"/>
+            <Setter Property="Background" Value="{DynamicResource BrushBgElevated}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="DataGridColumnHeader">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{DynamicResource BrushBorderSubtle}" BorderThickness="0,0,1,1" Padding="{TemplateBinding Padding}">
+                            <DockPanel>
+                                <Path x:Name="SortGlyph" DockPanel.Dock="Right" Data="{StaticResource IconChevronDown}" Width="8" Height="7"
+                                      Fill="{DynamicResource BrushTextSecondary}" Visibility="Collapsed" Stretch="Uniform" Margin="4,0,0,0"
+                                      RenderTransformOrigin="0.5,0.5"/>
+                                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Background" Value="{DynamicResource BrushBgSurfaceHover}"/>
+                            </Trigger>
+                            <Trigger Property="SortDirection" Value="Descending">
+                                <Setter TargetName="SortGlyph" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="SortDirection" Value="Ascending">
+                                <Setter TargetName="SortGlyph" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="SortGlyph" Property="RenderTransform">
+                                    <Setter.Value><RotateTransform Angle="180"/></Setter.Value>
+                                </Setter>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DiskRow" TargetType="DataGridRow">
+            <Setter Property="Background" Value="{DynamicResource BrushBgBase}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="2,0,0,0"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource BrushBgSurfaceHover}"/>
+                </Trigger>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource BrushBgRowSelected}"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource BrushTextPrimary}"/>
+                </Trigger>
+                <MultiTrigger>
+                    <MultiTrigger.Conditions>
+                        <Condition Property="IsSelected" Value="True"/>
+                        <Condition Property="IsMouseOver" Value="True"/>
+                    </MultiTrigger.Conditions>
+                    <Setter Property="Background" Value="{DynamicResource BrushBgRowSelected}"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource BrushTextPrimary}"/>
+                </MultiTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="DiskCell" TargetType="DataGridCell">
+            <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Style.Triggers>
+                <Trigger Property="IsSelected" Value="True">
+                    <Setter Property="Background" Value="Transparent"/>
+                    <Setter Property="BorderBrush" Value="Transparent"/>
+                    <Setter Property="Foreground" Value="{DynamicResource BrushTextPrimary}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="DiskNumber" TargetType="TextBlock">
+            <Setter Property="TextAlignment" Value="Right"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="4,0,8,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <WrapPanel Grid.Row="0" Margin="0,0,0,4">
+            <Button x:Name="ScanButton" Style="{DynamicResource BtnPrimaryWhite}" Padding="11,6" Content="Scan" Click="Scan_Click" Margin="0,0,6,4"/>
+            <Button x:Name="FolderButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Select folder" Click="Folder_Click" Margin="0,0,6,4"/>
+            <Button x:Name="DriveButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Whole drive" Click="Drive_Click" Margin="0,0,6,4"/>
+            <Button x:Name="StopButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Stop" Click="Stop_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
+            <WrapPanel x:Name="ResultTools" Visibility="Collapsed">
+                <Border Width="1" Height="18" Background="{DynamicResource BrushBorderSubtle}" Margin="2,0,8,4" VerticalAlignment="Center"/>
+                <Button x:Name="TreeButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Tree" Tag="Tree" Click="Mode_Click" Margin="0,0,6,4"/>
+                <Button x:Name="LargestButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Largest files" Tag="Largest" Click="Mode_Click" Margin="0,0,6,4"/>
+                <Button x:Name="RevealButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Show in tree" Click="Reveal_Click" Visibility="Collapsed" Margin="0,0,6,4"/>
+                <Button x:Name="ExplorerButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Explorer" Click="Explorer_Click" Margin="0,0,6,4"/>
+                <Button x:Name="ExportButton" Style="{DynamicResource BtnPill}" Padding="11,6" Content="Export CSV" Click="Export_Click" Margin="0,0,6,4"/>
+            </WrapPanel>
+        </WrapPanel>
+        <DockPanel x:Name="SearchPanel" Grid.Row="1" Margin="0,0,0,8">
+            <TextBlock x:Name="SearchLabel" Text="Search" Foreground="{DynamicResource BrushTextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+            <Button x:Name="FindButton" DockPanel.Dock="Right" Style="{DynamicResource BtnPill}" Content="Find" Click="Find_Click" Margin="6,0,0,0"/>
+            <Grid>
+                <TextBox x:Name="SearchBox" Height="30" Padding="10,0" VerticalContentAlignment="Center" TextChanged="Search_TextChanged" PreviewKeyDown="Search_PreviewKeyDown" AutomationProperties.LabeledBy="{Binding ElementName=SearchLabel}"/>
+                <TextBlock x:Name="SearchPlaceholder" Text="Name, path or *.zip" IsHitTestVisible="False" VerticalAlignment="Center" Margin="11,0" FontSize="12" Foreground="{DynamicResource BrushTextMuted}" TextTrimming="CharacterEllipsis"/>
+            </Grid>
+        </DockPanel>
+
+        <DataGrid x:Name="ResultsGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow"
+                  CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="False" CanUserResizeRows="False"
+                  CanUserResizeColumns="True" HeadersVisibility="Column" EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                  ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                  RowHeight="28" FontSize="12" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource BrushBorderSubtle}"
+                  Background="{DynamicResource BrushBgBase}" RowBackground="{DynamicResource BrushBgBase}"
+                  Foreground="{DynamicResource BrushTextPrimary}" BorderBrush="{DynamicResource BrushBorderCard}"
+                  ColumnHeaderStyle="{StaticResource DiskColumnHeader}" RowStyle="{StaticResource DiskRow}" CellStyle="{StaticResource DiskCell}"
+                  Sorting="Results_Sorting" SelectionChanged="Results_SelectionChanged" PreviewKeyDown="Results_PreviewKeyDown" MouseDoubleClick="Results_MouseDoubleClick">
+            <DataGrid.Columns>
+                <DataGridTemplateColumn x:Name="NameColumn" Header="Name" SortMemberPath="Name" Width="*" MinWidth="150">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <DockPanel Margin="{Binding Indent}" LastChildFill="True" ToolTip="{Binding Details}">
+                                <Button DockPanel.Dock="Left" Style="{DynamicResource BtnIconCircle}" Width="22" Height="22" Padding="0"
+                                        Margin="0,0,4,0" Visibility="{Binding ToggleVisibility}" Click="ToggleRow_Click"
+                                        AutomationProperties.Name="{Binding ToggleLabel}">
+                                    <Path Data="{StaticResource IconChevronDown}" Width="9" Height="7" Stretch="Uniform"
+                                          Fill="{DynamicResource BrushTextSecondary}" RenderTransformOrigin="0.5,0.5">
+                                        <Path.RenderTransform><RotateTransform Angle="{Binding Angle}"/></Path.RenderTransform>
+                                    </Path>
+                                </Button>
+                                <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                            </DockPanel>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTextColumn x:Name="LocationColumn" Header="Folder" Binding="{Binding FolderPath, Mode=OneWay}" CanUserSort="False" Width="*" MinWidth="130" Visibility="Collapsed">
+                    <DataGridTextColumn.ElementStyle>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Margin" Value="6,0"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                            <Setter Property="ToolTip" Value="{Binding Path}"/>
+                        </Style>
+                    </DataGridTextColumn.ElementStyle>
+                </DataGridTextColumn>
+                <DataGridTextColumn x:Name="LogicalColumn" Header="Size" SortMemberPath="Logical" Binding="{Binding Logical}" ElementStyle="{StaticResource DiskNumber}" Width="85"/>
+                <DataGridTextColumn x:Name="AllocatedColumn" Header="On disk" SortMemberPath="Allocated" Binding="{Binding Allocated}" ElementStyle="{StaticResource DiskNumber}" Width="85"/>
+                <DataGridTextColumn x:Name="FilesColumn" Header="Files" SortMemberPath="Files" Binding="{Binding Files}" ElementStyle="{StaticResource DiskNumber}" Width="65"/>
+                <DataGridTextColumn x:Name="ShareColumn" Header="% parent" SortMemberPath="Share" Binding="{Binding Share}" ElementStyle="{StaticResource DiskNumber}" Width="76"/>
+            </DataGrid.Columns>
+        </DataGrid>
+    </Grid>
+</UserControl>

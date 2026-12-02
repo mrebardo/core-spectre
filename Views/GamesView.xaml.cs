@@ -106,6 +106,10 @@ public partial class GamesView : UserControl
 
     public void UpdateActiveGames(List<ActiveGameInfo> games)
     {
+        if (ListActiveGames.ItemsSource is List<ActiveGameInfo> existing && existing.SequenceEqual(games))
+        {
+            return;
+        }
         ListActiveGames.ItemsSource = games;
         TxtNoActiveGames.Visibility = games.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }

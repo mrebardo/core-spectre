@@ -385,8 +385,7 @@ public static class MemoryService
             }
         }
 
-        GC.Collect(2, GCCollectionMode.Forced, true, true);
-        GC.WaitForPendingFinalizers();
+        GC.Collect(1, GCCollectionMode.Optimized, blocking: false);
 
         var after = GetCurrentStatus();
         long freed = Math.Max(0, after.AvailablePhysicalBytes - before.AvailablePhysicalBytes);
@@ -434,6 +433,9 @@ public static class MemoryService
                 if (TryThrottleBackgroundProcess(p.Id, p.StartTime.ToFileTimeUtc(), cancellationToken))
                     optimized++;
             }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (UnauthorizedAccessException) { }
+            catch (InvalidOperationException) { }
             catch (Exception ex) { Logger.Debug($"Background CPU opt skipped: {ex.Message}"); }
             finally { p.Dispose(); }
         }

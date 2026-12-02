@@ -36,6 +36,7 @@ public partial class SettingsView : UserControl
     private double _diskThresholdGb = 7.0;
     private Expander? _stickyExpander;
     private bool _startupChanging;
+    private bool _startupLoaded;
     private int _startupRefreshVersion;
     private List<StartupEntry> _startupEntries = new();
 
@@ -80,7 +81,6 @@ public partial class SettingsView : UserControl
     {
         InitializeComponent();
         ExpCustom.Collapsed += (s, e) => OnTabEditShouldDisable?.Invoke();
-        Loaded += (_, _) => _ = RefreshStartupListAsync();
     }
 
     public void ApplyLanguage(string language)
@@ -440,6 +440,11 @@ public partial class SettingsView : UserControl
         if (sender is Expander exp && exp.Content is FrameworkElement content)
         {
             if (_accordionCollapsing.TryGetValue(exp, out bool isCol) && isCol) return;
+            if (ReferenceEquals(exp, ExpMonitor) && !_startupLoaded)
+            {
+                _startupLoaded = true;
+                _ = RefreshStartupListAsync();
+            }
             AnimateExpand(exp, content);
             UpdateStickyHeader();
         }

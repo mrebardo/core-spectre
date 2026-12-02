@@ -13,6 +13,7 @@
     <Color x:Key="ColorBgElevated">#FFFFFF</Color>
     <Color x:Key="ColorBgButton">#EAECEF</Color>
     <Color x:Key="ColorBgButtonHover">#DFE2E6</Color>
+    <Color x:Key="ColorBgRowSelected">#D4D8E0</Color>
 
     <!-- Borders -->
     <Color x:Key="ColorBorder">#E5E7EB</Color>
@@ -35,6 +36,7 @@
     <SolidColorBrush x:Key="BrushBgElevated" Color="{StaticResource ColorBgElevated}"/>
     <SolidColorBrush x:Key="BrushBgButton" Color="{StaticResource ColorBgButton}"/>
     <SolidColorBrush x:Key="BrushBgButtonHover" Color="{StaticResource ColorBgButtonHover}"/>
+    <SolidColorBrush x:Key="BrushBgRowSelected" Color="{StaticResource ColorBgRowSelected}"/>
 
     <SolidColorBrush x:Key="BrushBorder" Color="{StaticResource ColorBorder}"/>
     <SolidColorBrush x:Key="BrushBorderCard" Color="{StaticResource ColorBorderCard}"/>

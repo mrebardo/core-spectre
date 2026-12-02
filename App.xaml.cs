@@ -19,6 +19,32 @@ public partial class App : Application
 {
     private Mutex? _instanceMutex;
     private CancellationTokenSource? _pipeCts;
+    private Task? _pipeTask;
+
+    internal static PipeSecurity CreateActivationPipeSecurity(bool includeIntegritySacl)
+    {
+        var sec = new PipeSecurity();
+        using var id = WindowsIdentity.GetCurrent();
+        if (id.User != null)
+        {
+            sec.AddAccessRule(new PipeAccessRule(id.User, PipeAccessRights.FullControl, AccessControlType.Allow));
+        }
+
+        if (includeIntegritySacl)
+        {
+            try
+            {
+                // Allow Medium-IL secondary instance (.csb open) to signal an elevated primary instance.
+                sec.SetSecurityDescriptorSddlForm("S:(ML;;NW;;;ME)", AccessControlSections.Audit);
+            }
+            catch (Exception sddlEx)
+            {
+                Logger.Debug($"Pipe SACL setup skipped: {sddlEx.Message}");
+            }
+        }
+
+        return sec;
+    }
 
     private static string GetUserScopeToken()
     {
@@ -65,28 +91,14 @@ public partial class App : Application
 
     private void StartActivationPipeListener(string pipeName, CancellationToken ct)
     {
-        _ = Task.Run(async () =>
+        _pipeTask = Task.Run(async () =>
         {
+            bool includeIntegritySacl = StorageService.IsAdministrator();
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    var sec = new PipeSecurity();
-                    using var id = WindowsIdentity.GetCurrent();
-                    if (id.User != null)
-                    {
-                        sec.AddAccessRule(new PipeAccessRule(id.User, PipeAccessRights.FullControl, AccessControlType.Allow));
-                    }
-                    try
-                    {
-                        // Allow Medium-IL secondary instance (.csb open) to signal an elevated primary instance
-                        sec.SetSecurityDescriptorSddlForm("S:(ML;;NW;;;ME)", AccessControlSections.Audit);
-                    }
-                    catch (Exception sddlEx)
-                    {
-                        Logger.Debug($"Pipe SACL setup skipped: {sddlEx.Message}");
-                    }
-
+                    var sec = CreateActivationPipeSecurity(includeIntegritySacl);
                     using var server = NamedPipeServerStreamAcl.Create(
                         pipeName,
                         PipeDirection.In,
@@ -114,7 +126,16 @@ public partial class App : Application
                         }, System.Windows.Threading.DispatcherPriority.Normal, ct);
                     }
                 }
+                catch (Exception ex) when (includeIntegritySacl && (ex is UnauthorizedAccessException || ex is PrivilegeNotHeldException))
+                {
+                    includeIntegritySacl = false;
+                    Logger.Debug($"Pipe SACL requires elevation, falling back to user ACL: {ex.Message}");
+                }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (ct.IsCancellationRequested)
                 {
                     break;
                 }
@@ -252,10 +273,20 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         AppDomain.CurrentDomain.UnhandledException -= HandleUnhandledException;
-        _pipeCts?.Cancel();
-        _pipeCts?.Dispose();
+        if (_pipeCts != null)
+        {
+            _pipeCts.Cancel();
+            try { _pipeTask?.Wait(200); } catch { }
+            if (_pipeTask == null || _pipeTask.IsCompleted)
+            {
+                _pipeCts.Dispose();
+            }
+            _pipeCts = null;
+            _pipeTask = null;
+        }
         try { _instanceMutex?.ReleaseMutex(); } catch { }
         _instanceMutex?.Dispose();
+        _instanceMutex = null;
         base.OnExit(e);
     }
 }

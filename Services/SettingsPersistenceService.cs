@@ -39,6 +39,8 @@ public class UserSettingsModel
     public bool CleanDismResetBase { get; set; } = false;
     public string StorageSortMode { get; set; } = "SizeDesc";
     public int TempMinAgeDays { get; set; } = 0;
+    public bool DiskGrowthEnabled { get; set; }
+    public int DiskGrowthLookbackMinutes { get; set; } = 1440;
     public List<string> DisabledCleanupTargets { get; set; } = new();
 
     // Extended usability, safety and automation features
@@ -176,6 +178,7 @@ public static class SettingsPersistenceService
         model.RamAlertThreshold = model.RamAlertThreshold > 0 ? Math.Clamp(model.RamAlertThreshold, 10.0, 100.0) : 85.0;
         model.HudOpacity = model.HudOpacity > 0 ? Math.Clamp(model.HudOpacity, 20.0, 100.0) : 90.0;
         model.TempMinAgeDays = Math.Clamp(model.TempMinAgeDays, 0, 90);
+        model.DiskGrowthLookbackMinutes = Math.Clamp(model.DiskGrowthLookbackMinutes, 1, DiskGrowthHistory.MaxLookbackMinutes);
         model.WatchedDriveLetter = NormalizeDriveLetter(model.WatchedDriveLetter);
         model.HudDriveLetter = string.IsNullOrWhiteSpace(model.HudDriveLetter) ? "" : NormalizeDriveLetter(model.HudDriveLetter, "");
         model.ActiveTabs ??= new List<string> { "overview", "ram", "storage", "games", "settings" };

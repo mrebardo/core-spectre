@@ -213,6 +213,14 @@ public static class GameBoostService
         return (false, string.Empty);
     }
 
+    public static bool HasBoostedProcesses
+    {
+        get
+        {
+            lock (_priorityLock) return _originalPriorities.Count > 0;
+        }
+    }
+
     public static List<ActiveGameInfo> GetActiveGames(
         bool isRu = false,
         IReadOnlyCollection<string>? customGameProcesses = null,
@@ -221,12 +229,8 @@ public static class GameBoostService
     {
         var result = new List<ActiveGameInfo>();
 
-        // Reuse single CPU sample if caller didn't already provide one
-        cpuByPid ??= ProcessTrackerService.SampleProcesses(ProcessSortMode.Cpu)
-            .ToDictionary(p => p.Pid, p => p.CpuPercent);
-
         var processes = Process.GetProcesses();
-        var activePids = new HashSet<int>();
+        var activePids = new HashSet<int>(processes.Length);
 
         foreach (var proc in processes)
         {
@@ -263,7 +267,9 @@ public static class GameBoostService
                 }
                 catch (Exception ex) { Logger.Debug("GameBoostService.cs: " + ex.Message); }
 
-                double cpu = cpuByPid.TryGetValue(proc.Id, out double c) ? c : 0.0;
+                double cpu = cpuByPid != null
+                    ? (cpuByPid.TryGetValue(proc.Id, out double c) ? c : 0.0)
+                    : Math.Round(ProcessTrackerService.SampleProcessCpu(proc), 1);
 
                 result.Add(new ActiveGameInfo(
                     proc.Id,
@@ -378,7 +384,7 @@ public static class GameBoostService
         int restored = 0;
         lock (_priorityLock)
         {
-            if (cancellationToken.IsCancellationRequested) return 0;
+            if (cancellationToken.IsCancellationRequested || _originalPriorities.Count == 0) return 0;
             foreach (var (pid, original) in _originalPriorities.ToArray())
             {
                 try

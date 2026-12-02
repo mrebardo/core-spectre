@@ -6,6 +6,25 @@ using Microsoft.Win32;
 
 namespace CoreSpectre.Services;
 
+internal sealed class SustainedThresholdTracker(TimeSpan requiredDuration)
+{
+    private DateTime? _highSinceUtc;
+
+    public bool Evaluate(bool isAboveThreshold, DateTime utcNow)
+    {
+        if (!isAboveThreshold)
+        {
+            _highSinceUtc = null;
+            return false;
+        }
+
+        _highSinceUtc ??= utcNow;
+        return (utcNow - _highSinceUtc.Value) >= requiredDuration;
+    }
+
+    public void Reset() => _highSinceUtc = null;
+}
+
 public record TelemetrySnapshot(
     double CpuLoadPercent,
     double RamUsedPercent,
@@ -56,11 +75,27 @@ public static class HardwareTelemetry
     private static int? _cachedPhysicalCores = null;
     private static string? _nvidiaSmiPath = null;
     private static bool _nvidiaSmiProbed = false;
+    private static int _nvidiaSmiFailures = 0;
+    private static DateTime _nvidiaSmiNextRetryUtc = DateTime.MinValue;
+    private static DateTime _gpuEngineUnavailableUntilUtc = DateTime.MinValue;
     private static DateTime _lastSensorSampleUtc = DateTime.MinValue;
     private sealed record GpuReading(double? Load, double? Temperature);
     private static volatile GpuReading _cachedGpu = new(null, null);
 
     public static bool IsRussianLanguage { get; set; }
+
+    public static void DisposeCounters()
+    {
+        lock (_sensorLock)
+        {
+            foreach (var counter in _gpuEngineCounters.Values)
+            {
+                try { counter.Dispose(); } catch { }
+            }
+            _gpuEngineCounters.Clear();
+            _gpuCountersLastRefreshUtc = DateTime.MinValue;
+        }
+    }
 
     public static int GetPhysicalCoreCount()
     {
@@ -242,8 +277,9 @@ public static class HardwareTelemetry
                     _nvidiaSmiPath = candidates.FirstOrDefault(path => Path.IsPathFullyQualified(path) && File.Exists(path));
                 }
 
-                if (!string.IsNullOrEmpty(_nvidiaSmiPath))
+                if (!string.IsNullOrEmpty(_nvidiaSmiPath) && DateTime.UtcNow >= _nvidiaSmiNextRetryUtc)
                 {
+                    bool nvidiaValid = false;
                     var psi = new ProcessStartInfo(_nvidiaSmiPath, "--query-gpu=utilization.gpu,temperature.gpu --format=csv,noheader,nounits")
                     {
                         CreateNoWindow = true,
@@ -257,7 +293,8 @@ public static class HardwareTelemetry
                         using var reader = p.StandardOutput;
                         using var readCts = new CancellationTokenSource();
                         var readTask = reader.ReadToEndAsync(readCts.Token);
-                        if (!p.WaitForExit(800))
+                        bool exited = p.WaitForExit(800);
+                        if (!exited)
                         {
                             try { p.Kill(entireProcessTree: true); } catch { }
                         }
@@ -272,19 +309,41 @@ public static class HardwareTelemetry
                             _ = readTask.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
                                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         }
-                        string line = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-                        var parts = line.Split(',');
-                        if (parts.Length >= 2)
+                        if (exited && p.ExitCode == 0)
                         {
-                            if (double.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double util))
-                                nvidiaUtil = Math.Clamp(util, 0, 100);
-                            if (double.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double temp))
-                                nvidiaTemp = temp;
+                            string line = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                            var parts = line.Split(',');
+                            if (parts.Length >= 2)
+                            {
+                                if (double.TryParse(parts[0].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double util))
+                                    nvidiaUtil = Math.Clamp(util, 0, 100);
+                                if (double.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out double temp))
+                                    nvidiaTemp = temp;
+                                nvidiaValid = nvidiaUtil.HasValue || nvidiaTemp.HasValue;
+                            }
                         }
+                    }
+
+                    if (nvidiaValid)
+                    {
+                        _nvidiaSmiFailures = 0;
+                        _nvidiaSmiNextRetryUtc = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        _nvidiaSmiFailures++;
+                        int backoffSeconds = Math.Min(600, 30 * (1 << Math.Min(4, _nvidiaSmiFailures - 1)));
+                        _nvidiaSmiNextRetryUtc = DateTime.UtcNow.AddSeconds(backoffSeconds);
                     }
                 }
             }
-            catch (Exception ex) { Logger.Debug("HardwareTelemetry nvidia-smi: " + ex.Message); }
+            catch (Exception ex)
+            {
+                _nvidiaSmiFailures++;
+                int backoffSeconds = Math.Min(600, 30 * (1 << Math.Min(4, _nvidiaSmiFailures - 1)));
+                _nvidiaSmiNextRetryUtc = DateTime.UtcNow.AddSeconds(backoffSeconds);
+                Logger.Debug("HardwareTelemetry nvidia-smi: " + ex.Message);
+            }
 
             if (!nvidiaUtil.HasValue)
             {
@@ -300,16 +359,28 @@ public static class HardwareTelemetry
         try
         {
             var now = DateTime.UtcNow;
+            if (now < _gpuEngineUnavailableUntilUtc)
+                return null;
+
             if (_gpuEngineCounters.Count == 0 || (now - _gpuCountersLastRefreshUtc).TotalSeconds >= 15)
             {
                 _gpuCountersLastRefreshUtc = now;
                 if (!PerformanceCounterCategory.Exists("GPU Engine"))
+                {
+                    _gpuEngineUnavailableUntilUtc = now.AddMinutes(5);
                     return null;
+                }
 
                 var cat = new PerformanceCounterCategory("GPU Engine");
                 var instances = cat.GetInstanceNames()
                     .Where(inst => inst.Contains("engtype_3D", StringComparison.OrdinalIgnoreCase))
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                if (instances.Count == 0 && _gpuEngineCounters.Count == 0)
+                {
+                    _gpuEngineUnavailableUntilUtc = now.AddMinutes(5);
+                    return null;
+                }
 
                 foreach (var stale in _gpuEngineCounters.Keys.Where(k => !instances.Contains(k)).ToList())
                 {

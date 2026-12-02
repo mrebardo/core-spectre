@@ -28,6 +28,7 @@ public enum ProcessSortMode
 public static class ProcessTrackerService
 {
     private static readonly Dictionary<int, (TimeSpan TotalTime, long SampleTime, double CpuPercent)> _previousTimes = new();
+    private static readonly HashSet<int> _inaccessiblePids = new();
     private static readonly object _lock = new();
 
     private static readonly HashSet<string> CriticalProcessNames = new(StringComparer.OrdinalIgnoreCase)
@@ -36,6 +37,57 @@ public static class ProcessTrackerService
         "lsass", "winlogon", "fontdrvhost", "dwm", "explorer", "corespectre",
         "svchost", "sihost", "audiodg", "spoolsv"
     };
+
+    /// <summary>
+    /// Samples CPU utilization for a single already-opened process without iterating all system processes.
+    /// </summary>
+    public static double SampleProcessCpu(Process proc)
+    {
+        int pid = proc.Id;
+        if (pid <= 4) return 0.0;
+
+        int processorCount = Math.Max(1, Environment.ProcessorCount);
+        long now = Stopwatch.GetTimestamp();
+
+        lock (_lock)
+        {
+            if (_inaccessiblePids.Contains(pid)) return 0.0;
+            return SampleCpuLocked(proc, pid, now, processorCount);
+        }
+    }
+
+    private static double SampleCpuLocked(Process proc, int pid, long now, int processorCount)
+    {
+        try
+        {
+            var totalTime = proc.TotalProcessorTime;
+            if (_previousTimes.TryGetValue(pid, out var prev) && totalTime >= prev.TotalTime)
+            {
+                double timeDiffMs = Stopwatch.GetElapsedTime(prev.SampleTime, now).TotalMilliseconds;
+                if (timeDiffMs > 100)
+                {
+                    double cpuDiffMs = (totalTime - prev.TotalTime).TotalMilliseconds;
+                    double cpuPercent = Math.Clamp((cpuDiffMs / (timeDiffMs * processorCount)) * 100.0, 0.0, 100.0);
+                    _previousTimes[pid] = (totalTime, now, cpuPercent);
+                    return cpuPercent;
+                }
+                return prev.CpuPercent;
+            }
+
+            _previousTimes[pid] = (totalTime, now, 0);
+            return 0.0;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            _inaccessiblePids.Add(pid);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            _inaccessiblePids.Add(pid);
+        }
+        catch (InvalidOperationException) { }
+        return 0.0;
+    }
 
     public static List<ProcessItemInfo> SampleProcesses(ProcessSortMode sortMode, string filter = "")
     {
@@ -57,35 +109,17 @@ public static class ProcessTrackerService
                     string name = proc.ProcessName;
                     string windowTitle = "";
                     long workingSet = 0;
-                    int threadCount = 1;
                     string priority = "Обычный";
                     bool isCritical = pid <= 4 || CriticalProcessNames.Contains(name);
                     double cpuPercent = 0.0;
 
-                    try
-                    {
-                        workingSet = proc.WorkingSet64;
-                        threadCount = proc.Threads.Count;
-                        windowTitle = proc.MainWindowTitle;
-                        priority = MapPriority(proc.BasePriority);
+                    try { workingSet = proc.WorkingSet64; } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+                    try { priority = MapPriority(proc.BasePriority); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
 
-                        var totalTime = proc.TotalProcessorTime;
-                        if (_previousTimes.TryGetValue(pid, out var prev) && totalTime >= prev.TotalTime)
-                        {
-                            double timeDiffMs = Stopwatch.GetElapsedTime(prev.SampleTime, now).TotalMilliseconds;
-                            if (timeDiffMs > 100)
-                            {
-                                double cpuDiffMs = (totalTime - prev.TotalTime).TotalMilliseconds;
-                                cpuPercent = Math.Clamp((cpuDiffMs / (timeDiffMs * processorCount)) * 100.0, 0.0, 100.0);
-                                _previousTimes[pid] = (totalTime, now, cpuPercent);
-                            }
-                            else cpuPercent = prev.CpuPercent;
-                        }
-                        else _previousTimes[pid] = (totalTime, now, 0);
-                    }
-                    catch (Exception ex)
+                    if (pid > 4 && !_inaccessiblePids.Contains(pid))
                     {
-                        Logger.Debug($"Process sample skipped for {name} ({pid}): {ex.Message}");
+                        try { windowTitle = proc.MainWindowTitle; } catch { }
+                        cpuPercent = SampleCpuLocked(proc, pid, now, processorCount);
                     }
 
                     if (!string.IsNullOrWhiteSpace(filter))
@@ -107,7 +141,7 @@ public static class ProcessTrackerService
                         FormattedRam = StorageService.FormatBytes(workingSet),
                         CpuPercent = Math.Round(cpuPercent, 1),
                         FormattedCpu = $"{cpuPercent:0.0}%",
-                        ThreadCount = threadCount,
+                        ThreadCount = 0,
                         Priority = priority,
                         IsCritical = isCritical,
                         HasWindow = !string.IsNullOrWhiteSpace(windowTitle)
@@ -121,11 +155,11 @@ public static class ProcessTrackerService
                 }
             }
 
-            var deadPids = _previousTimes.Keys.Where(k => !activePids.Contains(k)).ToList();
-            foreach (var d in deadPids)
+            foreach (var d in _previousTimes.Keys.Where(k => !activePids.Contains(k)).ToList())
             {
                 _previousTimes.Remove(d);
             }
+            _inaccessiblePids.RemoveWhere(pid => !activePids.Contains(pid));
         }
 
         if (sortMode == ProcessSortMode.Cpu)

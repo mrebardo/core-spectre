@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.0] - 2026-12-02
+
+### Added
+- **Local Disk Analyzer with Live Progressive Scan:** Native Win32 directory scanner (`DiskAnalysisService`) with on-demand UAC elevation over ACL Named Pipes, search by name/path/wildcard, tree & largest-files modes, Explorer reveal, and CSV export. Top-level scanned folders and progress percentage stream live into the grid while scanning.
+- **Sustained Threshold Alerts & Auto-Purge (`SustainedThresholdTracker`):** Tray warnings for high CPU/RAM now require sustained load (10s) instead of triggering on momentary 1-second spikes; automatic background optimization requires 15s sustained load and avoids forcing `EmptyWorkingSet` during CPU-only spikes.
+
+### Changed
+- **Streamlined Disk Analyzer Toolbar & Selection:** Consolidated scan and result actions into a single horizontal toolbar row, removed the Treemap button and "What grew?" gear popup, and enhanced selected-row contrast (`BrushBgRowSelected` + left accent bar) across Dark and Light themes.
+- **Startup & Telemetry Performance:** Deferred scheduled-task startup enumeration (`powershell.exe`) until the Settings monitoring section is expanded; eliminated per-file `CreateFileW(GENERIC_DELETE)` handle checks during `ScanTempLocations` cache sizing; switched `PurgeMemory` GC to non-blocking mode; removed `proc.Threads.Count` polling and per-second full process enumeration when checking active games; updated only the active visible tab; and added exponential backoff for `nvidia-smi.exe` and 5-minute cooldown when `GPU Engine` counters are unavailable.
+
+### Fixed
+- **Clean Process Exit:** Set `ShutdownMode="OnMainWindowClose"` in `App.xaml`, unconditionally closed `_hudWindow`, disposed `HardwareTelemetry` performance counters, waited cleanly for the single-instance pipe listener in `App.OnExit`, and prevented premature `CancellationTokenSource` disposal while telemetry tasks are in flight.
+- **Zero Log Spam Without Elevation:** Skipped Audit SACL setup on the single-instance activation pipe when running unelevated (with automatic fallback) and cached inaccessible PIDs in `ProcessTrackerService` instead of logging 40+ access-denied entries per second.
+
+---
+
 ## [1.2.0] - 2026-11-26
 
 ### Added

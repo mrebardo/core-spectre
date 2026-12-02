@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Pipes;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -41,7 +42,69 @@ public class UiLoadingTests
                 // Test instantiation of all standalone views
                 _ = new OverviewView();
                 _ = new PurgeView();
-                _ = new StorageView();
+                var storage = new StorageView();
+                Assert.Null(storage.FindName("BtnStorageOptions"));
+                Assert.Null(storage.DiskAnalyzer.FindName("MapButton"));
+                Assert.Null(storage.DiskAnalyzer.FindName("GrowthButton"));
+
+                storage.ApplyLanguage("RU");
+                foreach (double width in new[] { 644.0, 1164.0 })
+                {
+                    var size = new Size(width, 550);
+                    storage.Measure(size);
+                    storage.Arrange(new Rect(size));
+                    storage.UpdateLayout();
+                    var edge = storage.CleanTargetsTitle.TranslatePoint(new Point(storage.CleanTargetsTitle.ActualWidth, 0), storage);
+                    var arrow = storage.BtnDiskAnalysis.TranslatePoint(new Point(), storage);
+                    Assert.True(storage.CleanTargetsTitle.ActualWidth > 0);
+                    Assert.InRange(arrow.X - edge.X, 0, 6);
+                }
+                storage.BtnDiskAnalysis.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                var sectionMenu = Assert.IsType<ContextMenu>(storage.BtnDiskAnalysis.ContextMenu);
+                Assert.Same(storage.BtnDiskAnalysis, sectionMenu.PlacementTarget);
+                Assert.Equal(PlacementMode.Bottom, sectionMenu.Placement);
+                Assert.Equal(Visibility.Visible, storage.CleanupWorkspace.Visibility);
+                Assert.Equal(Visibility.Collapsed, storage.AnalyzerWorkspace.Visibility);
+                Assert.Equal("Temp: Все", storage.TxtTempAgeFilter.Text);
+                Assert.Equal("Сорт: Размер ↓", storage.TxtSortTargets.Text);
+                var targets = new[] { new CleanTargetItem("user_temp", "Test", @"D:\Temp", "1 KB", 1024, false) };
+                storage.CleanTargetsList.ItemsSource = targets;
+                var analyzerChoice = Assert.IsType<MenuItem>(sectionMenu.Items[1]);
+                Assert.Equal("Анализ диска", analyzerChoice.Header);
+                analyzerChoice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Assert.Equal(Visibility.Visible, storage.AnalyzerWorkspace.Visibility);
+                Assert.Equal(Visibility.Collapsed, storage.CleanupWorkspace.Visibility);
+                Assert.False(storage.DiskAnalyzer.IsScanning);
+
+                var storageSettings = new UserSettingsModel();
+                storage.BindSettings(storageSettings, () => { });
+                string? forwardedStatus = null;
+                storage.OnStatusChanged += msg => forwardedStatus = msg;
+                storage.DiskAnalyzer.SelectFolder(@"D:\Prog_Proj\CoreSpectre");
+                Assert.Contains("CoreSpectre", forwardedStatus);
+                storage.ApplyLanguage("RU");
+                Assert.Equal("Сканировать", storage.DiskAnalyzer.ScanButton.Content);
+                Assert.StartsWith("Весь диск", storage.DiskAnalyzer.DriveButton.Content?.ToString());
+                // Verify primary scan buttons share a single horizontal row
+                var wideSize = new Size(1164, 550);
+                storage.Measure(wideSize);
+                storage.Arrange(new Rect(wideSize));
+                storage.UpdateLayout();
+                var scanPos = storage.DiskAnalyzer.ScanButton.TranslatePoint(new Point(), storage.DiskAnalyzer);
+                var drivePos = storage.DiskAnalyzer.DriveButton.TranslatePoint(new Point(), storage.DiskAnalyzer);
+                Assert.Equal(scanPos.Y, drivePos.Y, 1);
+                storage.AnalyzerSectionButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                var cleanupChoice = Assert.IsType<MenuItem>(storage.AnalyzerSectionButton.ContextMenu.Items[0]);
+                Assert.Equal("Области безопасной очистки", cleanupChoice.Header);
+                cleanupChoice.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Assert.Equal(Visibility.Visible, storage.CleanupWorkspace.Visibility);
+                Assert.Equal(Visibility.Collapsed, storage.AnalyzerWorkspace.Visibility);
+                Assert.Equal(1, Grid.GetColumnSpan(storage.CleanupPane));
+                Assert.Same(targets, storage.CleanTargetsList.ItemsSource);
+                Assert.Equal(Visibility.Visible, storage.StorageConsole.Visibility);
+                Assert.Equal(Visibility.Visible, storage.CleanupActions.Visibility);
+                storage.ApplyLanguage("EN");
+                storage.StopAutoScan();
                 _ = new GamesView();
                 _ = new SettingsView();
                 var hud = new TelemetryHudWindow();
@@ -123,10 +186,12 @@ public class UiLoadingTests
                 Assert.Equal("CompactOS: Enabling...", mainWindow.ViewStorage.BtnCompactOsText.Text);
 
                 // Verify closing MainWindow actually closes the app instead of minimizing to tray
+                if (currentApp.CheckAccess()) Assert.Equal(ShutdownMode.OnMainWindowClose, currentApp.ShutdownMode);
                 bool wasClosed = false;
                 mainWindow.Closed += (_, _) => wasClosed = true;
                 mainWindow.Close();
                 Assert.True(wasClosed);
+                HardwareTelemetry.DisposeCounters();
             }
             catch (Exception ex)
             {
@@ -173,6 +238,7 @@ public class UiLoadingTests
                 {
                     var app = new App();
                     app.InitializeComponent();
+                    Assert.Equal(ShutdownMode.OnMainWindowClose, app.ShutdownMode);
                 }
 
                 LocalizationService.CurrentLanguage = "EN";
@@ -238,5 +304,41 @@ public class UiLoadingTests
         {
             Assert.Fail(failureDetails);
         }
+    }
+
+    [Fact]
+    public void ActivationPipeSecurity_WithoutSacl_CreatesPipeServerWithoutPrivilegeError()
+    {
+        string pipeName = $"CoreSpectre_TestPipe_{Guid.NewGuid():N}";
+        var sec = App.CreateActivationPipeSecurity(includeIntegritySacl: false);
+        using var server = NamedPipeServerStreamAcl.Create(
+            pipeName,
+            PipeDirection.In,
+            maxNumberOfServerInstances: 1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous,
+            inBufferSize: 1024,
+            outBufferSize: 1024,
+            sec);
+
+        Assert.NotNull(server);
+    }
+
+    [Fact]
+    public void SustainedThresholdTracker_IgnoresBriefSpikes_AndTriggersOnlyAfterDuration()
+    {
+        var tracker = new SustainedThresholdTracker(TimeSpan.FromSeconds(10));
+        var t0 = new DateTime(2026, 12, 2, 12, 0, 0, DateTimeKind.Utc);
+
+        Assert.False(tracker.Evaluate(true, t0));
+        Assert.False(tracker.Evaluate(true, t0.AddSeconds(5)));
+        Assert.False(tracker.Evaluate(true, t0.AddSeconds(9)));
+        Assert.True(tracker.Evaluate(true, t0.AddSeconds(10)));
+
+        // Brief drop resets the sustained window
+        Assert.False(tracker.Evaluate(false, t0.AddSeconds(11)));
+        Assert.False(tracker.Evaluate(true, t0.AddSeconds(12)));
+        Assert.False(tracker.Evaluate(true, t0.AddSeconds(21)));
+        Assert.True(tracker.Evaluate(true, t0.AddSeconds(22)));
     }
 }

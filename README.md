@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6)](https://github.com/mrebardo/core-spectre)
 [![Framework](https://img.shields.io/badge/.NET-10.0%20WPF-512BD4)](https://dotnet.microsoft.com/)
 [![Language](https://img.shields.io/badge/C%23-13.0-239120)](https://learn.microsoft.com/dotnet/csharp/)
-[![Release](https://img.shields.io/badge/Release-v1.2.0-success)](https://github.com/mrebardo/core-spectre/releases)
+[![Release](https://img.shields.io/badge/Release-v1.3.0-success)](https://github.com/mrebardo/core-spectre/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 High-performance Windows system utility, real-time hardware telemetry monitor, and gaming resource manager built with C# 13 and .NET 10 (WPF).
@@ -31,9 +31,9 @@ CoreSpectre provides real-time system monitoring, dual-engine memory and CPU opt
 - Storage-wide game library scanner with NTFS Junction deduplication and Minecraft launcher filtering.
 
 ### Storage Management & System Maintenance
-- **Configurable Cleanup Engine:** Granular per-target checkboxes directly in the target list (Temporary files with age filter, Windows Update `SoftwareDistribution` cache, Windows Error Reporting and CBS logs, GPU shader cache, browser HTTP cache, DNS cache, Recycle Bin, DISM Component Store maintenance, and optional ResetBase) with automatic 30-second background cache rescanning.
+- **Configurable Cleanup Engine:** Granular per-target checkboxes directly in the target list (Temporary files with age filter, Windows Update `SoftwareDistribution` cache, Windows Error Reporting and CBS logs, GPU shader cache, browser HTTP cache, DNS cache, Recycle Bin, DISM Component Store maintenance, and optional ResetBase) with automatic 60-second background cache rescanning.
 - **CompactOS Integration:** Toggle Windows WOF system file compression (`compact.exe /CompactOS`) directly from Storage with on-demand UAC elevation.
-- **Disk Analyzer & File Preview:** Inspect heavy folders, files over 100 MB, backup archives, and preview largest files inside each cleanup target before deleting.
+- **Local Disk Analyzer & File Preview:** Use the small menu next to **Safe Cleanup Targets** and choose **Disk analyzer**. Scan the selected drive or folder, or type a name, path or wildcard (such as `*.zip`) and press Enter to scan and search. Scanned folders and completion percentage stream live into the table during scanning, results show their folders and can be revealed in the tree, and the analyzer provides logical/allocated sizes, file counts, parent shares, a largest-files view, Explorer integration, and CSV export. Windows asks for administrator permission when needed. Use the same menu to return to cleanup, with its own Temp filter, sorting and file preview.
 - **System Restore Point & Rollback Protection:** Automated Windows System Restore Point creation (`Checkpoint-Computer`) before deep cleanup operations, with one-click access to the Windows System Restore wizard (`rstrui.exe`).
 - **Interactive Target Sorting:** Organize detected targets by Size (Descending / Ascending) or Alphabetical Name (A–Z), persisted across application sessions.
 
