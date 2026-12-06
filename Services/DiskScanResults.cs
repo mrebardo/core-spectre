@@ -86,6 +86,41 @@ internal static class DiskScanResults
         };
     }
 
+    public static List<int> FilterTopLevelIds(DiskScanIndex index, IEnumerable<int> ids)
+    {
+        var selected = new HashSet<int>();
+        foreach (int id in ids)
+        {
+            if ((uint)id < (uint)index.Count) selected.Add(id);
+        }
+
+        var result = new List<int>(selected.Count);
+        foreach (int id in selected)
+        {
+            bool hasSelectedAncestor = false;
+            for (int p = index[id].ParentId; p >= 0; p = index[p].ParentId)
+            {
+                if (selected.Contains(p))
+                {
+                    hasSelectedAncestor = true;
+                    break;
+                }
+            }
+            if (!hasSelectedAncestor) result.Add(id);
+        }
+        return result;
+    }
+
+    public static long SumLogicalBytes(DiskScanIndex index, IEnumerable<int> ids)
+    {
+        long total = 0;
+        foreach (int id in FilterTopLevelIds(index, ids))
+        {
+            total += index[id].LogicalBytes;
+        }
+        return total;
+    }
+
     public static double Share(DiskScanIndex index, int id)
     {
         long bytes = index[id].LogicalBytes;

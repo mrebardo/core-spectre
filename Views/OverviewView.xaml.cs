@@ -13,7 +13,6 @@ public partial class OverviewView : UserControl
     public event Action? OnCpuClicked;
     public event Action? OnRamClicked;
     public event Action? OnDiskCClicked;
-    public event Action? OnDiskDClicked;
     public event Action<FrameworkElement>? OnDiskDropdownClicked;
     public event Action? OnQuickPurgeClicked;
     public event Action? OnToggleHudClicked;
@@ -52,7 +51,6 @@ public partial class OverviewView : UserControl
         MetricRamAction.ToolTip = isEn ? "Switch to Memory Purge tab" : "Перейти на вкладку Очистки ОЗУ";
         BtnDiskAction.ToolTip = isEn ? "Open drive in Windows Explorer" : "Открыть накопитель в Проводнике";
         MetricDiskAction.ToolTip = isEn ? "Open drive in Windows Explorer" : "Открыть накопитель в Проводнике";
-        DashDiskDRow.ToolTip = isEn ? "Click to open data drive in Windows Explorer" : "Нажмите, чтобы открыть диск данных в Проводнике";
     }
 
     public void UpdateMetrics(
@@ -64,9 +62,6 @@ public partial class OverviewView : UserControl
         string watchedDrive,
         double diskFreeGb,
         double diskTotalGb,
-        string? diskDName,
-        double diskDFreeGb,
-        double diskDTotalGb,
         string gameBadge,
         string gameDetail,
         string healthBadge,
@@ -104,29 +99,12 @@ public partial class OverviewView : UserControl
         DashDiskCTitle.Text = isRu
             ? $"НАКОПИТЕЛЬ ({watchedDrive}:)"
             : $"STORAGE ({watchedDrive}:)";
-        DashDiskCVal.Text = diskTotalGb <= 0 ? "—" : isRu ? $"{diskFreeGb:0.0} ГБ" : $"{diskFreeGb:0.0} GB";
+        DashDiskCVal.Text = diskTotalGb <= 0 ? "—" : isRu ? $"{diskFreeGb:0.00} ГБ" : $"{diskFreeGb:0.00} GB";
         double diskUsedPercent = diskTotalGb > 0 ? ((diskTotalGb - diskFreeGb) / diskTotalGb) * 100.0 : 0;
         DashDiskCProgress.Value = Math.Clamp(diskUsedPercent, 0, 100);
         DashDiskCSub.Text = diskTotalGb <= 0 ? (isRu ? "Диск недоступен" : "Drive unavailable") : isRu
-            ? $"Свободно {diskFreeGb:0.0} из {diskTotalGb:0.0} ГБ"
-            : $"Free {diskFreeGb:0.0} of {diskTotalGb:0.0} GB";
-
-        // Secondary Disk
-        if (!string.IsNullOrEmpty(diskDName))
-        {
-            DashDiskDRow.Visibility = Visibility.Visible;
-            DashDiskDSep.Visibility = Visibility.Visible;
-            DashDiskDTitle.Text = isRu ? $"Диск данных ({diskDName}:)" : $"Data Drive ({diskDName}:)";
-            DashDiskDText.Text = isRu
-                ? $"Свободно: {diskDFreeGb:0.0} ГБ из {diskDTotalGb:0.0} ГБ"
-                : $"Free: {diskDFreeGb:0.0} GB of {diskDTotalGb:0.0} GB";
-            DashDiskDBadge.Text = isRu ? $"Диск {diskDName}:" : $"Drive {diskDName}:";
-        }
-        else
-        {
-            DashDiskDRow.Visibility = Visibility.Collapsed;
-            DashDiskDSep.Visibility = Visibility.Collapsed;
-        }
+            ? $"Свободно {diskFreeGb:0.00} из {diskTotalGb:0.00} ГБ"
+            : $"Free {diskFreeGb:0.00} of {diskTotalGb:0.00} GB";
 
         // GPU Sensors (only display values actually reported by hardware/driver)
         var gpuParts = new System.Collections.Generic.List<string>(2);
@@ -187,7 +165,6 @@ public partial class OverviewView : UserControl
     private void CpuMetric_Click(object sender, MouseButtonEventArgs e) => OnCpuClicked?.Invoke();
     private void RamMetric_Click(object sender, MouseButtonEventArgs e) => OnRamClicked?.Invoke();
     private void DiskCMetric_Click(object sender, MouseButtonEventArgs e) => OnDiskCClicked?.Invoke();
-    private void DiskDMetric_Click(object sender, MouseButtonEventArgs e) => OnDiskDClicked?.Invoke();
     private void BtnDiskDropdown_Click(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement fe) OnDiskDropdownClicked?.Invoke(fe);

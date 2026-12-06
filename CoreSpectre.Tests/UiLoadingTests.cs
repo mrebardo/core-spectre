@@ -40,12 +40,18 @@ public class UiLoadingTests
                 }
 
                 // Test instantiation of all standalone views
-                _ = new OverviewView();
+                var overview = new OverviewView();
+                Assert.Null(overview.FindName("DashDiskDRow"));
+                overview.UpdateMetrics(10, "CPU", 40, 3.2, 8.0, "C", 11.14, 55.89, "Waiting", "Idle", "Healthy", "OK");
+                Assert.Contains($"{11.14:0.00}", overview.DashDiskCVal.Text);
+                Assert.Contains($"{11.14:0.00}", overview.DashDiskCSub.Text);
+                Assert.Contains($"{55.89:0.00}", overview.DashDiskCSub.Text);
                 _ = new PurgeView();
                 var storage = new StorageView();
                 Assert.Null(storage.FindName("BtnStorageOptions"));
                 Assert.Null(storage.DiskAnalyzer.FindName("MapButton"));
-                Assert.Null(storage.DiskAnalyzer.FindName("GrowthButton"));
+                Assert.NotNull(storage.DiskAnalyzer.FindName("GrowthButton"));
+                Assert.NotNull(storage.DiskAnalyzer.FindName("GrowthBaselineButton"));
 
                 storage.ApplyLanguage("RU");
                 foreach (double width in new[] { 644.0, 1164.0 })
@@ -80,8 +86,9 @@ public class UiLoadingTests
                 storage.BindSettings(storageSettings, () => { });
                 string? forwardedStatus = null;
                 storage.OnStatusChanged += msg => forwardedStatus = msg;
-                storage.DiskAnalyzer.SelectFolder(@"D:\Prog_Proj\CoreSpectre");
-                Assert.Contains("CoreSpectre", forwardedStatus);
+                string sampleFolder = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+                storage.DiskAnalyzer.SelectFolder(sampleFolder);
+                Assert.Contains(Path.GetFileName(sampleFolder), forwardedStatus);
                 storage.ApplyLanguage("RU");
                 Assert.Equal("Сканировать", storage.DiskAnalyzer.ScanButton.Content);
                 Assert.StartsWith("Весь диск", storage.DiskAnalyzer.DriveButton.Content?.ToString());

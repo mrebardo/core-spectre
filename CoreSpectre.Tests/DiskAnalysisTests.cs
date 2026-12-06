@@ -253,6 +253,132 @@ public class DiskAnalysisTests
         }
     }
 
+    [Fact]
+    public void FilterTopLevelIds_And_SumLogicalBytes_AvoidsDoubleCountingNestedItems()
+    {
+        var index = new DiskScanIndex(new DiskScanSummary(@"D:\", 1, DateTimeOffset.UnixEpoch, 0, 0),
+            [new(0, -1, @"D:\", 42, 44, 3, DiskEntryFlags.Directory),
+             new(1, 0, "archives", 33, 40, 2, DiskEntryFlags.Directory),
+             new(2, 0, "side.csv", 9, 4, 1, DiskEntryFlags.None),
+             new(3, 1, "data.tmp", 15, 20, 1, DiskEntryFlags.None),
+             new(4, 1, "backup.bin", 18, 20, 1, DiskEntryFlags.None)]);
+
+        var top = DiskScanResults.FilterTopLevelIds(index, [1, 3, 4, 2]);
+        Assert.Equal([1, 2], top.OrderBy(id => id).ToArray());
+        Assert.Equal(42, DiskScanResults.SumLogicalBytes(index, [1, 3, 4, 2]));
+    }
+
+    [Fact]
+    public void WithoutDeleted_SubtractsSizesOnceAndRemapsIds()
+    {
+        var index = new DiskScanIndex(new DiskScanSummary(@"D:\", 1, DateTimeOffset.UnixEpoch, 0, 0),
+            [new(0, -1, @"D:\", 42, 44, 3, DiskEntryFlags.Directory),
+             new(1, 0, "archives", 33, 40, 2, DiskEntryFlags.Directory),
+             new(2, 0, "side.csv", 9, 4, 1, DiskEntryFlags.None),
+             new(3, 1, "data.tmp", 15, 20, 1, DiskEntryFlags.None),
+             new(4, 1, "backup.bin", 18, 20, 1, DiskEntryFlags.None)]);
+
+        var pruned = index.WithoutDeleted(new HashSet<int>([1, 4]), out var remap);
+        Assert.Equal(2, pruned.Count);
+        Assert.Equal(9, pruned[0].LogicalBytes);
+        Assert.Equal(4, pruned[0].AllocatedBytes);
+        Assert.Equal(1, pruned[0].FileCount);
+        Assert.True(remap.TryGetValue(2, out int mappedSide));
+        Assert.Equal("side.csv", pruned[mappedSide].Name);
+        Assert.False(remap.ContainsKey(1));
+        Assert.False(remap.ContainsKey(4));
+    }
+
+    [Fact]
+    public void ScanMany_ScansMultipleFolders_DeduplicatesNested_AndResolvesFullPathsAndDeletion()
+    {
+        using var fixture = new DirectoryFixture();
+        string alpha = Directory.CreateDirectory(Path.Combine(fixture.Path, "Alpha")).FullName;
+        string alphaSub = Directory.CreateDirectory(Path.Combine(alpha, "Sub")).FullName;
+        string beta = Directory.CreateDirectory(Path.Combine(fixture.Path, "Beta")).FullName;
+        string fileA = Path.Combine(alphaSub, "a.bin");
+        string fileB = Path.Combine(beta, "b.bin");
+        File.WriteAllBytes(fileA, new byte[120]);
+        File.WriteAllBytes(fileB, new byte[80]);
+
+        var entries = new List<DiskScanEntry>();
+        var summary = DiskAnalysisService.ScanMany([alpha, beta, alphaSub], entries.Add, null, CancellationToken.None, isEn: true);
+        var index = new DiskScanIndex(summary, entries);
+
+        Assert.True(index.IsMultiRoot);
+        Assert.Equal([alpha, beta], index.Summary.Roots);
+        Assert.Equal(200, index[0].LogicalBytes);
+        Assert.Equal(2, index[0].FileCount);
+
+        var fileARow = DiskScanResults.Query(index, DiskScanMode.Tree, DiskScanSort.Name, false, "a.bin", new HashSet<int>(), null, CancellationToken.None);
+        var fileBRow = DiskScanResults.Query(index, DiskScanMode.Tree, DiskScanSort.Name, false, "b.bin", new HashSet<int>(), null, CancellationToken.None);
+        Assert.Equal(fileA, index.FullPath(Assert.Single(fileARow).Id));
+        Assert.Equal(fileB, index.FullPath(Assert.Single(fileBRow).Id));
+
+        // Removing the first scanned root keeps Beta intact and updates Summary.Roots
+        int alphaId = index.Children(0).First();
+        var pruned = index.WithoutDeleted(new HashSet<int>([alphaId]), out _);
+        Assert.True(pruned.IsMultiRoot);
+        Assert.Equal([beta], pruned.Summary.Roots);
+        Assert.Equal(80, pruned[0].LogicalBytes);
+        var remainingB = DiskScanResults.Query(pruned, DiskScanMode.Tree, DiskScanSort.Name, false, "b.bin", new HashSet<int>(), null, CancellationToken.None);
+        Assert.Equal(fileB, pruned.FullPath(Assert.Single(remainingB).Id));
+    }
+
+    [Fact]
+    public void GrowthWithFallback_UsesEarliestRecentSnapshot_AndSupportsExplicitBaselineAndMultiRoot()
+    {
+        using var fixture = new DirectoryFixture();
+        var t0 = new DateTimeOffset(2026, 12, 3, 17, 0, 0, TimeSpan.Zero);
+        var t1 = t0.AddMinutes(5);
+        var t2 = t0.AddMinutes(10);
+
+        var s0 = MakeSingle(t0, 100);
+        var s1 = MakeSingle(t1, 150);
+        var s2 = MakeSingle(t2, 260);
+
+        DiskGrowthHistory.SaveSnapshot(s0, CancellationToken.None, fixture.Path);
+        DiskGrowthHistory.SaveSnapshot(s1, CancellationToken.None, fixture.Path);
+
+        // Asking for 24h lookback when snapshots are only 5-10m old falls back cleanly to t0.
+        var fallback = DiskGrowthHistory.EvaluateWithFallback(s2, 24 * 60, null, save: false, CancellationToken.None, fixture.Path);
+        Assert.True(fallback.FallbackToAvailable);
+        Assert.Equal(t0, fallback.BaselineUtc);
+        Assert.Equal(2, fallback.PastSnapshotCount);
+        Assert.Contains(new DiskGrowthEntry(1, 160), fallback.Entries);
+
+        // Explicit snapshot baseline allows comparing against s1 directly.
+        var available = DiskGrowthHistory.ListAvailableSnapshots(s2, CancellationToken.None, fixture.Path);
+        Assert.Equal([t1, t0], available.Select(x => x.CapturedUtc).ToArray());
+        var explicitResult = DiskGrowthHistory.EvaluateWithFallback(s2, 24 * 60, available[0].Ticks, save: false, CancellationToken.None, fixture.Path);
+        Assert.False(explicitResult.FallbackToAvailable);
+        Assert.Equal(t1, explicitResult.BaselineUtc);
+        Assert.Contains(new DiskGrowthEntry(1, 110), explicitResult.Entries);
+
+        // Multi-root snapshots with identically named subfolders under separate roots do not collide.
+        string[] roots = [@"D:\Alpha", @"D:\Beta"];
+        var m0 = MakeMulti(t0, 50, 10);
+        var m1 = MakeMulti(t1, 120, 10);
+        DiskGrowthHistory.SaveSnapshot(m0, CancellationToken.None, fixture.Path);
+        var multiGrowth = DiskGrowthHistory.EvaluateWithFallback(m1, 24 * 60, null, save: false, CancellationToken.None, fixture.Path);
+        Assert.True(multiGrowth.FallbackToAvailable);
+        Assert.Contains(new DiskGrowthEntry(3, 70), multiGrowth.Entries);
+        Assert.DoesNotContain(multiGrowth.Entries, e => e.Id == 4);
+
+        DiskScanIndex MakeSingle(DateTimeOffset time, long bytes) => new(
+            new DiskScanSummary(fixture.Path, 7, time, 0, 0),
+            [new(0, -1, fixture.Path, bytes, bytes, 1, DiskEntryFlags.Directory),
+             new(1, 0, "logs", bytes, bytes, 1, DiskEntryFlags.Directory)]);
+
+        DiskScanIndex MakeMulti(DateTimeOffset time, long alphaSubBytes, long betaSubBytes) => new(
+            new DiskScanSummary("Selected folders (2)", 7, time, 0, 0, roots),
+            [new(0, -1, "Selected folders (2)", alphaSubBytes + betaSubBytes, alphaSubBytes + betaSubBytes, 2, DiskEntryFlags.Directory),
+             new(1, 0, "Alpha", alphaSubBytes, alphaSubBytes, 1, DiskEntryFlags.Directory),
+             new(2, 0, "Beta", betaSubBytes, betaSubBytes, 1, DiskEntryFlags.Directory),
+             new(3, 1, "Sub", alphaSubBytes, alphaSubBytes, 1, DiskEntryFlags.Directory),
+             new(4, 2, "Sub", betaSubBytes, betaSubBytes, 1, DiskEntryFlags.Directory)]);
+    }
+
     private sealed class DirectoryFixture : IDisposable
     {
         public string Path { get; } = Directory.CreateDirectory(System.IO.Path.Combine(AppContext.BaseDirectory,

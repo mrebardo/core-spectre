@@ -92,6 +92,9 @@ public partial class PurgeView : UserControl
 
             ExtendedMemPanel.Visibility = Visibility.Visible;
             BtnPurgeStandby.Visibility = Visibility.Visible;
+            BtnPurgeStandby.ToolTip = isEn
+                ? "Clears Windows Standby List (requires Administrator). Useful when free RAM is low, but resets cached files/shaders — avoid right before launching a game."
+                : "Очищает Standby List Windows (нужны права администратора). Полезно при нехватке свободной ОЗУ, но сбрасывает файловый и шейдерный кэш — избегай запуска прямо перед игрой.";
             SetStandbyPurgeBusy(_isStandbyBusy);
             BtnRestoreCpu.Visibility = Visibility.Collapsed;
 

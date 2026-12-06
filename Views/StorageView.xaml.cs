@@ -51,7 +51,16 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
     public event Action<string>? OnStatusChanged;
     public event Action? OnCleanupCompleted;
     public event PropertyChangedEventHandler? PropertyChanged;
-    public Func<string, string, string, string, string, Task<bool>>? ShowConfirmDialogAsync { get; set; }
+    private Func<string, string, string, string, string, Task<bool>>? _showConfirmDialogAsync;
+    public Func<string, string, string, string, string, Task<bool>>? ShowConfirmDialogAsync
+    {
+        get => _showConfirmDialogAsync;
+        set
+        {
+            _showConfirmDialogAsync = value;
+            if (DiskAnalyzer != null) DiskAnalyzer.ShowConfirmDialogAsync = value;
+        }
+    }
 
     public CompactOsState CompactOsState
     {
@@ -110,6 +119,7 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         _currentSortMode = _settings.StorageSortMode ?? "SizeDesc";
         DiskAnalyzer.CanStartScan = () => !_stopped && !_isStorageOperationRunning && !_isCompactOsPromptOpen && CanExecuteCompactOs;
         DiskAnalyzer.OnStatusChanged += msg => OnStatusChanged?.Invoke(msg);
+        DiskAnalyzer.OnDiskChanged += () => OnCleanupCompleted?.Invoke();
         DiskAnalyzer.SetDefaultDrive(_settings.WatchedDriveLetter);
         UpdateSortButtonText();
         UpdateTempAgeText();
@@ -732,6 +742,36 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         if (ReportBusyAnalyzer()) return;
 
         bool isEn = LocalizationService.IsEnglish;
+        var opts = new StorageCleanupOptions(
+            _settings.CleanTempFiles,
+            _settings.CleanSoftwareDistribution,
+            _settings.CleanLogsAndReports,
+            _settings.CleanDnsCache,
+            _settings.CleanRecycleBin,
+            _settings.CleanGpuShaderCache,
+            _settings.CleanBrowserCache,
+            _settings.CleanDismComponentCleanup,
+            _settings.CleanDismResetBase,
+            new HashSet<string>(_settings.DisabledCleanupTargets ?? new List<string>(), StringComparer.OrdinalIgnoreCase),
+            _settings.TempMinAgeDays
+        );
+
+        bool isAdmin = StorageService.IsAdministrator();
+        bool needsAdmin = !isAdmin && StorageService.HasAdminCleanupStages(opts);
+        bool runElevated = false;
+        if (needsAdmin && ShowConfirmDialogAsync != null)
+        {
+            string title = isEn ? "Administrator Rights Required" : "Требуются права администратора";
+            string msg = isEn
+                ? "Selected cleanup targets include protected system areas (Windows Temp, Windows Update cache, WER/CBS logs, or DISM) that require Administrator privileges.\n\nGrant rights to clean everything in one pass, or clean user-level caches only?"
+                : "В выбранных областях есть защищённые системные папки (Windows Temp, кэш обновлений, отчёты WER/CBS или DISM), для которых нужны права администратора.\n\nВыдать права и очистить всё за один раз, или очистить только пользовательские кэши?";
+            string confirmBtn = isEn ? "Grant Rights" : "Дать права";
+            string cancelBtn = isEn ? "User Only" : "Без прав";
+
+            runElevated = await ShowConfirmDialogAsync(title, msg, confirmBtn, cancelBtn, "IconShield");
+            if (_stopped) return;
+        }
+
         _isStorageOperationRunning = true;
         _cleanupCts = new CancellationTokenSource();
 
@@ -746,55 +786,46 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
 
         try
         {
-            var opts = new StorageCleanupOptions(
-                _settings.CleanTempFiles,
-                _settings.CleanSoftwareDistribution,
-                _settings.CleanLogsAndReports,
-                _settings.CleanDnsCache,
-                _settings.CleanRecycleBin,
-                _settings.CleanGpuShaderCache,
-                _settings.CleanBrowserCache,
-                _settings.CleanDismComponentCleanup,
-                _settings.CleanDismResetBase,
-                new HashSet<string>(_settings.DisabledCleanupTargets ?? new List<string>(), StringComparer.OrdinalIgnoreCase),
-                _settings.TempMinAgeDays
-            );
-
             var ct = _cleanupCts.Token;
-            var res = await Task.Run(() => StorageService.ExecuteDeepCleanupAsync(isEn, stepMsg =>
+            if (runElevated)
             {
-                LogStorage(stepMsg);
-            }, opts, adminStagesOnly: false, cancellationToken: ct));
-
-            OnStatusChanged?.Invoke(res.SummaryMessage);
-
-            if (ct.IsCancellationRequested) return;
-            await PerformScanCoreAsync(showLog: false);
-            OnCleanupCompleted?.Invoke();
-
-            if (!_cleanupCts.IsCancellationRequested &&
-                res.AdminSkippedStages > 0 &&
-                !StorageService.IsAdministrator() &&
-                ShowConfirmDialogAsync != null)
-            {
-                string title = isEn ? "Administrator Rights Required" : "Требуются права администратора";
-                string msg = isEn
-                    ? $"Cleanup finished, but {res.AdminSkippedStages} system area(s) still contain files that require Administrator privileges (Windows Temp, Windows Update cache, WER/CBS logs, or DISM).\n\nCoreSpectre will run a secure elevated background worker to clean the remaining system areas without closing the app. Grant rights?"
-                    : $"Очистка завершена, но часть системных областей ({res.AdminSkippedStages} этап(а/ов)) не была очищена — для них требуются права администратора (Windows Temp, кэш обновлений, отчёты WER/CBS или DISM).\n\nCoreSpectre запустит защищённый фоновый процесс с правами администратора и доочистит оставшиеся области, не закрывая окно приложения. Дать права?";
-                string confirmBtn = isEn ? "Grant Rights" : "Дать права";
-                string cancelBtn = isEn ? "Skip" : "Нет";
-
-                bool grantAdmin = await ShowConfirmDialogAsync(title, msg, confirmBtn, cancelBtn, "IconShield");
+                var adminRun = await RunElevatedWorkerCleanupAsync(isEn, opts, ct, rescanAfter: false);
                 if (ct.IsCancellationRequested) return;
-                if (grantAdmin)
+
+                var userRes = await Task.Run(() => StorageService.ExecuteDeepCleanupAsync(isEn, stepMsg =>
                 {
-                    await RunElevatedWorkerCleanupAsync(isEn, opts, ct);
+                    LogStorage(stepMsg);
+                }, opts, adminStagesOnly: false, cancellationToken: ct, skipAdminStages: true));
+
+                if (ct.IsCancellationRequested) return;
+
+                if (adminRun.Result != null)
+                {
+                    long totalFreed = adminRun.Result.BytesFreed + userRes.BytesFreed;
+                    int totalRemoved = adminRun.Result.FilesRemoved + userRes.FilesRemoved;
+                    OnStatusChanged?.Invoke(isEn
+                        ? $"Cleanup completed. Freed: {StorageService.FormatBytes(totalFreed)}, removed {totalRemoved} files."
+                        : $"Очистка завершена. Освобождено: {StorageService.FormatBytes(totalFreed)}, удалено файлов: {totalRemoved}.");
                 }
                 else
                 {
-                    OnStatusChanged?.Invoke(isEn ? "Remaining protected files skipped." : "Защищённые системные файлы оставлены без изменений.");
+                    OnStatusChanged?.Invoke(userRes.SummaryMessage);
                 }
             }
+            else
+            {
+                bool skipAdmin = needsAdmin && ShowConfirmDialogAsync != null;
+                var res = await Task.Run(() => StorageService.ExecuteDeepCleanupAsync(isEn, stepMsg =>
+                {
+                    LogStorage(stepMsg);
+                }, opts, adminStagesOnly: false, cancellationToken: ct, skipAdminStages: skipAdmin));
+
+                OnStatusChanged?.Invoke(res.SummaryMessage);
+                if (ct.IsCancellationRequested) return;
+            }
+
+            await PerformScanCoreAsync(showLog: false);
+            OnCleanupCompleted?.Invoke();
         }
         catch (Exception ex)
         {
@@ -870,7 +901,8 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
         PersistSettings();
     }
 
-    private async Task RunElevatedWorkerCleanupAsync(bool isEn, StorageCleanupOptions opts, CancellationToken ct)
+    private async Task<ElevatedWorkerRunResult> RunElevatedWorkerCleanupAsync(
+        bool isEn, StorageCleanupOptions opts, CancellationToken ct, bool rescanAfter = true)
     {
         LogStorage(isEn
             ? "[UAC] Starting elevated cleanup worker over ACL Named Pipe (window stays active)..."
@@ -904,9 +936,13 @@ public partial class StorageView : UserControl, INotifyPropertyChanged
             OnStatusChanged?.Invoke(run.ErrorMessage);
         }
 
-        if (ct.IsCancellationRequested) return;
-        await PerformScanCoreAsync(showLog: false);
-        OnCleanupCompleted?.Invoke();
+        if (ct.IsCancellationRequested) return run;
+        if (rescanAfter)
+        {
+            await PerformScanCoreAsync(showLog: false);
+            OnCleanupCompleted?.Invoke();
+        }
+        return run;
     }
 
     private void StartStorageCooldown(int seconds)

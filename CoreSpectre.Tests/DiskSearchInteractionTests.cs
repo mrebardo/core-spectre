@@ -160,6 +160,287 @@ public class DiskSearchInteractionTests
         finally { view.Stop(); LocalizationService.CurrentLanguage = language; }
     });
 
+    [Fact]
+    public Task SelectedRow_AppliesRowSelectedBackgroundAndLeftAccentBorder() => OnStaAsync(async () =>
+    {
+        var scan = new DiskScanRunResult(false, new DiskScanIndex(
+            new DiskScanSummary(@"C:\Root", 1, DateTimeOffset.UtcNow, 0, 0),
+            [
+                new(0, -1, @"C:\Root", 200, 200, 2, DiskEntryFlags.Directory),
+                new(1, 0, "alpha.bin", 120, 120, 1, DiskEntryFlags.None),
+                new(2, 0, "beta.bin", 80, 80, 1, DiskEntryFlags.None)
+            ]), null);
+
+        var view = new DiskAnalysisView((_, _, _, _) => Task.FromResult(scan));
+        try
+        {
+            view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count == 3, view);
+
+            var size = new Size(820, 430);
+            view.Measure(size);
+            view.Arrange(new Rect(size));
+            view.UpdateLayout();
+
+            view.ResultsGrid.SelectedIndex = 0;
+            view.ResultsGrid.UpdateLayout();
+
+            var row = Assert.IsType<DataGridRow>(view.ResultsGrid.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.Same(Application.Current!.FindResource("BrushBgRowSelected"), row.Background);
+            Assert.Same(Application.Current.FindResource("BrushTextPrimary"), row.BorderBrush);
+            Assert.True(row.BorderThickness.Left > 0);
+        }
+        finally { view.Stop(); }
+    });
+
+    [Fact]
+    public Task MultiSelection_And_ContextMenu_WorkForSingleAndMultipleItems_AndDeletesWithoutDoubleSubtraction() => OnStaAsync(async () =>
+    {
+        string language = LocalizationService.CurrentLanguage;
+        LocalizationService.CurrentLanguage = "RU";
+        var recycled = new List<string>();
+        var scan = new DiskScanRunResult(false, new DiskScanIndex(
+            new DiskScanSummary(@"C:\Root", 1, DateTimeOffset.UtcNow, 0, 0),
+            [
+                new(0, -1, @"C:\Root", 300, 300, 3, DiskEntryFlags.Directory),
+                new(1, 0, "alpha.bin", 100, 100, 1, DiskEntryFlags.None),
+                new(2, 0, "beta.bin", 120, 120, 1, DiskEntryFlags.None),
+                new(3, 0, "gamma.bin", 80, 80, 1, DiskEntryFlags.None)
+            ]), null);
+
+        var view = new DiskAnalysisView((_, _, _, _) => Task.FromResult(scan), (path, _) =>
+        {
+            recycled.Add(path);
+            return true;
+        });
+        string? lastStatus = null;
+        int diskChanged = 0;
+        view.OnStatusChanged += s => lastStatus = s;
+        view.OnDiskChanged += () => diskChanged++;
+        view.ShowConfirmDialogAsync = (_, _, _, _, _) => Task.FromResult(true);
+
+        try
+        {
+            Assert.True(DiskAnalysisView.IsProtectedPath(@"C:\Root", 0));
+            Assert.True(DiskAnalysisView.IsProtectedPath(@"C:\", 1));
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            Assert.True(DiskAnalysisView.IsProtectedPath(winDir, 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(sysDir, 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(Path.Combine(sysDir, "drivers", "etc", "hosts"), 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(Path.Combine(winDir, "SysWOW64", "cmd.exe"), 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(Path.Combine(winDir, "WinSxS", "Backup"), 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(Path.Combine(winDir, "explorer.exe"), 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(@"C:\pagefile.sys", 1));
+            Assert.True(DiskAnalysisView.IsProtectedPath(@"C:\$Recycle.Bin", 1));
+            Assert.False(DiskAnalysisView.IsProtectedPath(Path.Combine(winDir, "Temp", "junk.tmp"), 1));
+            Assert.False(DiskAnalysisView.IsProtectedPath(@"C:\Root\alpha.bin", 1));
+
+            view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count == 4, view);
+
+            // Single selection context menu includes Explorer, Properties, Copy path, Move to Recycle Bin
+            view.ResultsGrid.SelectedItems.Clear();
+            view.ResultsGrid.SelectedItems.Add(view.ResultsGrid.Items[1]);
+            Assert.True(view.ExplorerButton.IsEnabled);
+            var singleMenu = view.BuildRowContextMenu();
+            Assert.NotNull(singleMenu);
+            var singleHeaders = singleMenu!.Items.OfType<MenuItem>().Select(m => m.Header?.ToString()).ToList();
+            Assert.Contains("Открыть в Проводнике", singleHeaders);
+            Assert.Contains("Свойства", singleHeaders);
+            Assert.Contains("Копировать путь", singleHeaders);
+            Assert.Contains("Удалить в Корзину", singleHeaders);
+
+            // Multi-selection disables single-target Explorer button, updates summary, and builds batch menu
+            view.ResultsGrid.SelectedItems.Add(view.ResultsGrid.Items[2]);
+            Assert.Equal(2, view.ResultsGrid.SelectedItems.Count);
+            Assert.False(view.ExplorerButton.IsEnabled);
+            Assert.Contains("Выбрано объектов: 2", lastStatus);
+
+            var multiMenu = view.BuildRowContextMenu();
+            Assert.NotNull(multiMenu);
+            var multiHeaders = multiMenu!.Items.OfType<MenuItem>().Select(m => m.Header?.ToString()).ToList();
+            Assert.DoesNotContain("Открыть в Проводнике", multiHeaders);
+            Assert.Contains("Копировать пути (2)", multiHeaders);
+            Assert.Contains("Удалить в Корзину (2)", multiHeaders);
+
+            // Confirm delete moves both items via injected recycler and prunes tree immediately
+            await view.DeleteSelectedAsync();
+            Assert.Equal(2, recycled.Count);
+            Assert.Equal(2, view.ResultsGrid.Items.Count);
+            Assert.Equal(1, diskChanged);
+        }
+        finally
+        {
+            view.Stop();
+            LocalizationService.CurrentLanguage = language;
+        }
+    });
+
+    [Fact]
+    public void MarqueeRowRange_MatchesWindowsBoxIntersectionBoundaries()
+    {
+        Assert.Equal((0, -1), DiskAnalysisView.GetIntersectingRowRange(0, 10, 28, 0));
+        Assert.Equal((0, 0), DiskAnalysisView.GetIntersectingRowRange(5, 5, 28, 5));
+        Assert.Equal((0, 1), DiskAnalysisView.GetIntersectingRowRange(10, 30, 28, 5));
+        Assert.Equal((1, 2), DiskAnalysisView.GetIntersectingRowRange(28, 84, 28, 5));
+        Assert.Equal((0, -1), DiskAnalysisView.GetIntersectingRowRange(150, 220, 28, 5));
+    }
+
+    [Fact]
+    public Task EmptySpaceRightClick_ClearsSelection_And_ThemeStylesSeparatorWithoutGutterOffset() => OnStaAsync(async () =>
+    {
+        var scan = new DiskScanRunResult(false, new DiskScanIndex(
+            new DiskScanSummary(@"C:\Root", 1, DateTimeOffset.UtcNow, 0, 0),
+            [
+                new(0, -1, @"C:\Root", 200, 200, 2, DiskEntryFlags.Directory),
+                new(1, 0, "alpha.bin", 120, 120, 1, DiskEntryFlags.None),
+                new(2, 0, "beta.bin", 80, 80, 1, DiskEntryFlags.None)
+            ]), null);
+
+        var view = new DiskAnalysisView((_, _, _, _) => Task.FromResult(scan));
+        try
+        {
+            view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count == 3, view);
+
+            view.ResultsGrid.SelectedItems.Add(view.ResultsGrid.Items[1]);
+            Assert.NotEmpty(view.ResultsGrid.SelectedItems);
+
+            // Empty-space context menu when nothing is selected only exposes Select All
+            view.ResultsGrid.SelectedItems.Clear();
+            var emptyMenu = view.BuildRowContextMenu();
+            Assert.NotNull(emptyMenu);
+            Assert.Single(emptyMenu!.Items.OfType<MenuItem>());
+
+            // Both dark and light themes must define MenuItem.SeparatorStyleKey (no 24px Aero gutter offset)
+            var mainWindow = new MainWindow();
+            foreach (bool isLight in new[] { true, false })
+            {
+                mainWindow.SetTheme(isLight);
+                var sepStyle = Assert.IsType<Style>(Application.Current!.TryFindResource(MenuItem.SeparatorStyleKey));
+                Assert.Equal(typeof(Separator), sepStyle.TargetType);
+            }
+            mainWindow.Close();
+        }
+        finally { view.Stop(); }
+    });
+
+    [Fact]
+    public Task SelectFolders_SupportsMultipleFolders_UpdatesButton_AndScansBothBranches() => OnStaAsync(async () =>
+    {
+        string root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"multi-folder-{Guid.NewGuid():N}")).FullName;
+        string dirA = Directory.CreateDirectory(Path.Combine(root, "LogsA")).FullName;
+        string dirB = Directory.CreateDirectory(Path.Combine(root, "CacheB")).FullName;
+        File.WriteAllBytes(Path.Combine(dirA, "one.log"), new byte[100]);
+        File.WriteAllBytes(Path.Combine(dirB, "two.dat"), new byte[250]);
+
+        string language = LocalizationService.CurrentLanguage;
+        LocalizationService.CurrentLanguage = "RU";
+        try
+        {
+            IReadOnlyList<string>? receivedTargets = null;
+            var view = new DiskAnalysisView((paths, english, progress, ct) =>
+            {
+                receivedTargets = paths;
+                var list = new List<DiskScanEntry>();
+                var summary = DiskAnalysisService.ScanMany(paths, list.Add, progress.Report, ct, english);
+                return Task.FromResult(new DiskScanRunResult(false, new DiskScanIndex(summary, list), null));
+            }, null);
+
+            try
+            {
+                view.SelectFolders([dirA, dirB]);
+                Assert.Equal("Папок: 2…", view.FolderButton.Content);
+                Assert.True(view.DriveButton.IsEnabled);
+
+                view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count == 3, view);
+
+                Assert.Equal([dirA, dirB], receivedTargets);
+                Assert.False(view.ExplorerButton.IsEnabled); // Virtual root selected by default
+
+                view.DriveButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Assert.Equal("Выбрать папки…", view.FolderButton.Content);
+                Assert.False(view.DriveButton.IsEnabled);
+            }
+            finally { view.Stop(); }
+        }
+        finally
+        {
+            LocalizationService.CurrentLanguage = language;
+            Directory.Delete(root, recursive: true);
+        }
+    });
+
+    [Fact]
+    public Task GrowthMode_SavesBaseline_FallsBackToRecentSnapshot_AndRevealsGrownFolder() => OnStaAsync(async () =>
+    {
+        string root = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"growth-{Guid.NewGuid():N}")).FullName;
+        string historyDir = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"growth-hist-{Guid.NewGuid():N}")).FullName;
+        string language = LocalizationService.CurrentLanguage;
+        LocalizationService.CurrentLanguage = "RU";
+        try
+        {
+            string grownDir = Directory.CreateDirectory(Path.Combine(root, "Cache")).FullName;
+            string payload = Path.Combine(grownDir, "pack.bin");
+            File.WriteAllBytes(payload, new byte[100]);
+
+            var view = new DiskAnalysisView((paths, _, progress, ct) => Task.Run(() =>
+            {
+                var entries = new List<DiskScanEntry>();
+                var summary = DiskAnalysisService.Scan(paths[0], entries.Add, progress.Report, ct);
+                return new DiskScanRunResult(false, new DiskScanIndex(summary, entries), null);
+            }, ct), null)
+            {
+                GrowthHistoryDirectory = historyDir
+            };
+            string? status = null;
+            view.OnStatusChanged += message => status = message;
+            try
+            {
+                view.SelectFolder(root);
+                view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count > 0, view);
+
+                view.GrowthButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => status != null && status.Contains("Базовый снимок сохранён", StringComparison.Ordinal), view);
+                Assert.Equal(Visibility.Visible, view.GrowthBaselineButton.Visibility);
+                Assert.Equal(Visibility.Visible, view.GrowthColumn.Visibility);
+
+                // Grow folder by +400 bytes and rescan within seconds; 24h default period must fall back cleanly.
+                File.WriteAllBytes(payload, new byte[500]);
+                await Task.Delay(30);
+                view.TreeButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => view.GrowthColumn.Visibility == Visibility.Collapsed, view);
+
+                view.ScanButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => !view.IsScanning && view.ResultsGrid.Items.Count > 0, view);
+
+                view.GrowthButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => status != null && status.Contains("Выросло папок:", StringComparison.Ordinal), view);
+                Assert.Contains("ближайшая база", status);
+                Assert.Equal(2, view.ResultsGrid.Items.Count); // root + Cache
+
+                var cacheRow = view.ResultsGrid.Items.Cast<object>().First(item =>
+                    Equals(System.ComponentModel.TypeDescriptor.GetProperties(item)["Name"]?.GetValue(item), "Cache"));
+                Assert.Equal("+400 B", System.ComponentModel.TypeDescriptor.GetProperties(cacheRow)["Growth"]?.GetValue(cacheRow));
+                view.ResultsGrid.SelectedItem = cacheRow;
+                Assert.True(view.RevealButton.IsEnabled);
+
+                view.RevealButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                await UntilAsync(() => view.GrowthColumn.Visibility == Visibility.Collapsed && view.ResultsGrid.Items.Count >= 2, view);
+            }
+            finally { view.Stop(); }
+        }
+        finally
+        {
+            LocalizationService.CurrentLanguage = language;
+            Directory.Delete(root, recursive: true);
+            Directory.Delete(historyDir, recursive: true);
+        }
+    });
+
     private static async Task UntilAsync(Func<bool> predicate, DiskAnalysisView view)
     {
         var start = System.Diagnostics.Stopwatch.StartNew();

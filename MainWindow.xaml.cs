@@ -156,7 +156,6 @@ public partial class MainWindow : Window
         ViewOverview.OnCpuClicked += () => OpenPurgeTab(isCpu: true);
         ViewOverview.OnRamClicked += () => OpenPurgeTab(isCpu: false);
         ViewOverview.OnDiskCClicked += () => OpenDriveExplorer(_watchedDriveLetter);
-        ViewOverview.OnDiskDClicked += () => OpenSecondaryDriveExplorer();
         ViewOverview.OnDiskDropdownClicked += fe => ShowDiskDropdown(fe);
         ViewOverview.OnQuickPurgeClicked += () => _ = ExecuteCombinedPurgeAsync();
         ViewOverview.OnToggleHudClicked += () => ToggleHudWindow();
@@ -557,7 +556,7 @@ public partial class MainWindow : Window
         QuickCpuText.Text = $"{sample.CpuLoadPercent:0}%";
         QuickRamText.Text = sample.RamTotalBytes > 0 ? $"{sample.RamUsedPercent:0}%" : "N/A";
         QuickDiskLabel.Text = isEn ? $"Drive {watchedLetter}: " : $"Диск {watchedLetter}: ";
-        QuickDiskText.Text = watchedTotalGb <= 0 ? "—" : isEn ? $"{watchedFreeGb:0.0} GB" : $"{watchedFreeGb:0.0} ГБ";
+        QuickDiskText.Text = watchedTotalGb <= 0 ? "—" : isEn ? $"{watchedFreeGb:0.00} GB" : $"{watchedFreeGb:0.00} ГБ";
         QuickDiskMetric.ToolTip = isEn
             ? $"Open Drive {watchedLetter}: in Windows Explorer"
             : $"Открыть диск {watchedLetter}: в Проводнике";
@@ -615,9 +614,6 @@ public partial class MainWindow : Window
                     watchedLetter,
                     watchedFreeGb,
                     watchedTotalGb,
-                    sample.HasSecondaryDataDrive ? sample.DataDriveLetter : null,
-                    sample.DiskDFreeGb,
-                    sample.DiskDTotalGb,
                     gameBadge,
                     gameDetail,
                     healthBadge,
@@ -808,19 +804,6 @@ public partial class MainWindow : Window
                 ? $"Failed to open explorer: {ex.Message}"
                 : $"Не удалось открыть Проводник: {ex.Message}";
         }
-    }
-
-    private async void OpenSecondaryDriveExplorer()
-    {
-        try
-        {
-            string sys = HardwareTelemetry.GetSystemDriveLetter();
-            var secondary = await Task.Run(() => DriveInfo.GetDrives()
-                .FirstOrDefault(d => d.DriveType == DriveType.Fixed && d.IsReady &&
-                    !d.Name.StartsWith(sys, StringComparison.OrdinalIgnoreCase)));
-            if (!_isClosing && secondary != null) OpenDriveExplorer(secondary.Name.TrimEnd('\\', ':'));
-        }
-        catch (Exception ex) { Logger.Warn($"Could not resolve secondary drive: {ex.Message}"); }
     }
 
     private void ToggleHudWindow()

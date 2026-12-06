@@ -72,7 +72,8 @@ public record ElevatedCleanupJob(
     List<string> DisabledTargetKeys,
     string Action = "cleanup",
     int TempMinAgeDays = 0,
-    string? AnalysisRoot = null
+    string? AnalysisRoot = null,
+    List<string>? AnalysisRoots = null
 );
 
 public record ElevatedWorkerRunResult(
@@ -218,6 +219,12 @@ public static partial class StorageService
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(
+        Microsoft.Win32.SafeHandles.SafePipeHandle Pipe,
+        out uint ClientProcessId);
+
     private const uint GENERIC_DELETE = 0x00010000;
     private const uint FILE_READ_ATTRIBUTES = 0x00000080;
     private const uint FILE_SHARE_READ = 0x00000001;
@@ -231,6 +238,16 @@ public static partial class StorageService
 
     public static bool IsValidPipeName(string? pipeName) =>
         !string.IsNullOrWhiteSpace(pipeName) && ValidPipeRegex.IsMatch(pipeName);
+
+    internal static bool VerifyConnectedClientPid(NamedPipeServerStream pipeServer, int expectedPid, out uint actualPid)
+    {
+        actualPid = 0;
+        if (!GetNamedPipeClientProcessId(pipeServer.SafePipeHandle, out actualPid))
+        {
+            return false;
+        }
+        return expectedPid > 0 && actualPid == (uint)expectedPid;
+    }
 
     public static NamedPipeServerStream CreateSecurePipeServer(string pipeName)
     {
@@ -813,12 +830,22 @@ public static partial class StorageService
         catch (NotSupportedException) { return false; }
     }
 
+    internal static bool HasAdminCleanupStages(StorageCleanupOptions options)
+    {
+        var disabled = options.DisabledTargetKeys ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return (options.CleanTemp && !disabled.Contains("win_temp")) ||
+               (options.CleanSoftwareDistribution && (!disabled.Contains("sw_dist") || !disabled.Contains("deliv_opt"))) ||
+               (options.CleanLogsAndReports && (!disabled.Contains("wer") || !disabled.Contains("cbs_logs"))) ||
+               (options.CleanDismComponentCleanup && !disabled.Contains("dism_cleanup"));
+    }
+
     public static async Task<CleanResult> ExecuteDeepCleanupAsync(
         bool isEn,
         Action<string> logCallback,
         StorageCleanupOptions? options = null,
         bool adminStagesOnly = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool skipAdminStages = false)
     {
         if (options == null)
         {
@@ -848,7 +875,7 @@ public static partial class StorageService
         bool isAdmin = IsAdministrator();
 
         // Stage 0: Restore Point creation
-        if (!cancellationToken.IsCancellationRequested)
+        if (!skipAdminStages && !cancellationToken.IsCancellationRequested)
         {
             if (isAdmin)
             {
@@ -868,8 +895,8 @@ public static partial class StorageService
                         ? (isEn ? "System Protection disabled or 24h checkpoint limit reached" : "защита системы отключена или сработал суточный лимит Windows")
                         : reason;
                     logCallback(isEn
-                        ? $"[Restore Point] Skipped ({detail})."
-                        : $"[Точка восстановления] Пропущено ({detail}).");
+                        ? $"[Restore Point] Not created ({detail}). Continuing without a new restore point."
+                        : $"[Точка восстановления] Не создана ({detail}). Очистка продолжится без новой точки восстановления.");
                 }
             }
             else
@@ -882,14 +909,14 @@ public static partial class StorageService
 
         // Stage 1: Temp Folders
         bool cleanUserTemp = !adminStagesOnly && options.CleanTemp && !disabled.Contains("user_temp");
-        bool cleanWinTemp = options.CleanTemp && !disabled.Contains("win_temp");
+        bool cleanWinTemp = !skipAdminStages && options.CleanTemp && !disabled.Contains("win_temp");
         if (!cancellationToken.IsCancellationRequested && (cleanUserTemp || cleanWinTemp))
         {
             if (!adminStagesOnly)
             {
                 logCallback(isEn
-                    ? "[1/7] Cleaning temporary folders (%TEMP% and Windows Temp)..."
-                    : "[1/7] Очистка временных папок (%TEMP% и Windows Temp)...");
+                    ? (cleanWinTemp ? "[1/7] Cleaning temporary folders (%TEMP% and Windows Temp)..." : "[1/7] Cleaning user temporary folder (%TEMP%)...")
+                    : (cleanWinTemp ? "[1/7] Очистка временных папок (%TEMP% и Windows Temp)..." : "[1/7] Очистка пользовательской папки (%TEMP%)..."));
             }
             else if (cleanWinTemp)
             {
@@ -935,8 +962,8 @@ public static partial class StorageService
         }
 
         // Stage 2: Windows Update & Delivery Optimization
-        bool cleanSwDist = options.CleanSoftwareDistribution && !disabled.Contains("sw_dist");
-        bool cleanDelivOpt = options.CleanSoftwareDistribution && !disabled.Contains("deliv_opt");
+        bool cleanSwDist = !skipAdminStages && options.CleanSoftwareDistribution && !disabled.Contains("sw_dist");
+        bool cleanDelivOpt = !skipAdminStages && options.CleanSoftwareDistribution && !disabled.Contains("deliv_opt");
         if (!cancellationToken.IsCancellationRequested && (cleanSwDist || cleanDelivOpt))
         {
             string swDist = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SoftwareDistribution", "Download");
@@ -973,7 +1000,7 @@ public static partial class StorageService
                 adminSkippedStages++;
             }
         }
-        else if (!adminStagesOnly && !cancellationToken.IsCancellationRequested)
+        else if (!adminStagesOnly && !skipAdminStages && !cancellationToken.IsCancellationRequested)
         {
             logCallback(isEn
                 ? "[2/7] Windows Update cache: Skipped by user configuration."
@@ -983,7 +1010,7 @@ public static partial class StorageService
         // Stage 3: Error Reports and Diagnostic Logs (excluding active CBS.log)
         bool cleanCrashDumps = !adminStagesOnly && options.CleanLogsAndReports && !disabled.Contains("crash_dumps");
         bool cleanWer = options.CleanLogsAndReports && !disabled.Contains("wer");
-        bool cleanCbs = options.CleanLogsAndReports && !disabled.Contains("cbs_logs");
+        bool cleanCbs = !skipAdminStages && options.CleanLogsAndReports && !disabled.Contains("cbs_logs");
         if (!cancellationToken.IsCancellationRequested && (cleanCrashDumps || cleanWer || cleanCbs))
         {
             logCallback(isEn
@@ -1014,21 +1041,24 @@ public static partial class StorageService
                     hasErrors |= r6.HasErrors || r7.HasErrors;
                 }
 
-                if (isAdmin)
+                if (!skipAdminStages)
                 {
-                    var r8 = CleanDirectoryContents(Path.Combine(progData, "Microsoft", "Windows", "WER", "ReportArchive"), cancellationToken);
-                    var r9 = CleanDirectoryContents(Path.Combine(progData, "Microsoft", "Windows", "WER", "ReportQueue"), cancellationToken);
-                    totalFreed += r8.BytesFreed + r9.BytesFreed;
-                    totalRemoved += r8.FilesRemoved + r9.FilesRemoved;
-                    totalSkipped += r8.FilesSkipped + r9.FilesSkipped;
-                    hasErrors |= r8.HasErrors || r9.HasErrors;
-                }
-                else
-                {
-                    logCallback(isEn
-                        ? "[System WER Archive] Skipped: administrator privileges required."
-                        : "[Системные отчёты WER] Пропущено: нужны права администратора.");
-                    adminSkippedStages++;
+                    if (isAdmin)
+                    {
+                        var r8 = CleanDirectoryContents(Path.Combine(progData, "Microsoft", "Windows", "WER", "ReportArchive"), cancellationToken);
+                        var r9 = CleanDirectoryContents(Path.Combine(progData, "Microsoft", "Windows", "WER", "ReportQueue"), cancellationToken);
+                        totalFreed += r8.BytesFreed + r9.BytesFreed;
+                        totalRemoved += r8.FilesRemoved + r9.FilesRemoved;
+                        totalSkipped += r8.FilesSkipped + r9.FilesSkipped;
+                        hasErrors |= r8.HasErrors || r9.HasErrors;
+                    }
+                    else
+                    {
+                        logCallback(isEn
+                            ? "[System WER Archive] Skipped: administrator privileges required."
+                            : "[Системные отчёты WER] Пропущено: нужны права администратора.");
+                        adminSkippedStages++;
+                    }
                 }
             }
 
@@ -1052,7 +1082,7 @@ public static partial class StorageService
                 }
             }
         }
-        else if (!adminStagesOnly && !cancellationToken.IsCancellationRequested)
+        else if (!adminStagesOnly && !skipAdminStages && !cancellationToken.IsCancellationRequested)
         {
             logCallback(isEn
                 ? "[3/7] Error reports and CBS logs: Skipped by user configuration."
@@ -1181,7 +1211,7 @@ public static partial class StorageService
         }
 
         // Stage 7: Windows Component Store Cleanup (DISM)
-        if (!cancellationToken.IsCancellationRequested && options.CleanDismComponentCleanup && !disabled.Contains("dism_cleanup"))
+        if (!skipAdminStages && !cancellationToken.IsCancellationRequested && options.CleanDismComponentCleanup && !disabled.Contains("dism_cleanup"))
         {
             bool useResetBase = options.CleanDismResetBase && !disabled.Contains("dism_resetbase");
             string dismArgs = useResetBase
@@ -1260,7 +1290,7 @@ public static partial class StorageService
                 adminSkippedStages++;
             }
         }
-        else if (!adminStagesOnly && !cancellationToken.IsCancellationRequested)
+        else if (!adminStagesOnly && !skipAdminStages && !cancellationToken.IsCancellationRequested)
         {
             logCallback(isEn
                 ? "[7/7] DISM Component Cleanup: Skipped by user configuration."
@@ -1301,22 +1331,30 @@ public static partial class StorageService
         return new ElevatedWorkerRunResult(run.ElevationCancelled, run.Result, run.ErrorMessage);
     }
 
-    internal static async Task<DiskScanRunResult> ScanDiskAsync(string path, bool isEn,
+    internal static Task<DiskScanRunResult> ScanDiskAsync(string path, bool isEn,
+        IProgress<DiskScanProgress> progress, CancellationToken cancellationToken) =>
+        ScanDiskManyAsync([path], isEn, progress, cancellationToken);
+
+    internal static async Task<DiskScanRunResult> ScanDiskManyAsync(IReadOnlyList<string> paths, bool isEn,
         IProgress<DiskScanProgress> progress, CancellationToken cancellationToken)
     {
-        string root = DiskAnalysisService.NormalizeLocalPath(path);
+        var roots = DiskAnalysisService.NormalizeAndDeduplicateRoots(paths);
+        if (roots.Count == 0) throw new ArgumentException("Select at least one local folder.", nameof(paths));
+
         var entries = new List<DiskScanEntry>();
         if (IsAdministrator())
         {
             return await Task.Run(() =>
             {
-                var summary = DiskAnalysisService.Scan(root, entries.Add, progress.Report, cancellationToken);
+                var summary = DiskAnalysisService.ScanMany(roots, entries.Add, progress.Report, cancellationToken, isEn);
                 return new DiskScanRunResult(false, new DiskScanIndex(summary, entries), null);
             }, cancellationToken).ConfigureAwait(false);
         }
 
         var job = new ElevatedCleanupJob(isEn, false, false, false, false, false, false, false,
-            DisabledTargetKeys: [], Action: "disk_scan", AnalysisRoot: root);
+            DisabledTargetKeys: [], Action: "disk_scan",
+            AnalysisRoot: roots.Count == 1 ? roots[0] : null,
+            AnalysisRoots: roots.Count > 1 ? roots : null);
         var run = await RunElevatedJobAsync<DiskScanSummary>(job, null, (prefix, payload) =>
         {
             if (prefix == "DAT")
@@ -1329,8 +1367,18 @@ public static partial class StorageService
                 progress.Report(JsonSerializer.Deserialize<DiskScanProgress>(payload));
         }, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        if (run.Result != null && !string.Equals(root, run.Result.Root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("The worker scanned an unexpected path.");
+        if (run.Result != null)
+        {
+            if (roots.Count == 1)
+            {
+                if (!string.Equals(roots[0], run.Result.Root, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The worker scanned an unexpected path.");
+            }
+            else if (run.Result.Roots == null || !run.Result.Roots.SequenceEqual(roots, StringComparer.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException("The worker scanned an unexpected folder list.");
+            }
+        }
         return new DiskScanRunResult(run.ElevationCancelled,
             run.Result == null ? null : new DiskScanIndex(run.Result, entries), run.ErrorMessage);
     }
@@ -1393,6 +1441,15 @@ public static partial class StorageService
                         connectCts.Cancel();
                         await Task.WhenAll(connectTask, exitMonitor).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     }
+                }
+
+                if (!VerifyConnectedClientPid(pipeServer, proc.Id, out uint connectedPid))
+                {
+                    Logger.Warn($"Elevated pipe client PID mismatch: expected {proc.Id}, got {connectedPid}.");
+                    pipeServer.Disconnect();
+                    return (false, null, isEn
+                        ? "Elevated pipe connection rejected due to unexpected client process ID."
+                        : "Подключение к защищённому каналу отклонено: неожиданный PID клиента.");
                 }
 
                 await pipeServer.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(job) + "\n"), execCts.Token).ConfigureAwait(false);
@@ -1502,9 +1559,12 @@ public static partial class StorageService
             if (workCts.IsCancellationRequested) return 1;
             if (action == "disk_scan")
             {
-                if (!IsAdministrator() || string.IsNullOrWhiteSpace(job.AnalysisRoot))
+                IReadOnlyList<string> scanRoots = job.AnalysisRoots is { Count: > 0 }
+                    ? job.AnalysisRoots
+                    : (!string.IsNullOrWhiteSpace(job.AnalysisRoot) ? [job.AnalysisRoot] : []);
+                if (!IsAdministrator() || scanRoots.Count == 0)
                 {
-                    SendFrame("ERR", string.IsNullOrWhiteSpace(job.AnalysisRoot)
+                    SendFrame("ERR", scanRoots.Count == 0
                         ? (job.IsEnglish ? "No scan location was selected." : "Не выбран диск или папка для сканирования.")
                         : (job.IsEnglish ? "Windows did not grant administrator access. Retry the scan and confirm the UAC request."
                             : "Windows не предоставила права администратора. Повтори сканирование и подтверди запрос UAC."));
@@ -1520,11 +1580,11 @@ public static partial class StorageService
                         batch.Clear();
                     }
 
-                    var summary = DiskAnalysisService.Scan(job.AnalysisRoot, entry =>
+                    var summary = DiskAnalysisService.ScanMany(scanRoots, entry =>
                     {
                         batch.Add(entry);
                         if (batch.Count == 256) FlushBatch();
-                    }, progress => SendFrame("PRG", JsonSerializer.Serialize(progress)), workCts.Token);
+                    }, progress => SendFrame("PRG", JsonSerializer.Serialize(progress)), workCts.Token, job.IsEnglish);
                     FlushBatch();
                     SendFrame("RES", JsonSerializer.Serialize(summary));
                     return workCts.IsCancellationRequested ? 1 : 0;
@@ -1582,6 +1642,77 @@ public static partial class StorageService
         }
     }
 
+    internal readonly record struct RestorePointRecord(uint SequenceNumber, string Description, DateTime? CreatedUtc);
+
+    internal static bool HasNewRestorePoint(
+        IEnumerable<RestorePointRecord> before,
+        IEnumerable<RestorePointRecord> after,
+        DateTime startedUtc,
+        string expectedDescription)
+    {
+        var beforeSeqs = new HashSet<uint>();
+        uint maxBeforeSeq = 0;
+        foreach (var item in before)
+        {
+            beforeSeqs.Add(item.SequenceNumber);
+            if (item.SequenceNumber > maxBeforeSeq) maxBeforeSeq = item.SequenceNumber;
+        }
+
+        DateTime minCreatedUtc = startedUtc.AddMinutes(-5);
+        foreach (var item in after)
+        {
+            if (beforeSeqs.Contains(item.SequenceNumber) || item.SequenceNumber <= maxBeforeSeq)
+                continue;
+
+            if (item.CreatedUtc is { } created && created < minCreatedUtc)
+                continue;
+
+            if (string.IsNullOrWhiteSpace(expectedDescription) ||
+                string.IsNullOrWhiteSpace(item.Description) ||
+                item.Description.Contains(expectedDescription, StringComparison.OrdinalIgnoreCase) ||
+                item.CreatedUtc >= startedUtc.AddMinutes(-2))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryReadRestorePoints(out List<RestorePointRecord> points)
+    {
+        points = new List<RestorePointRecord>();
+        try
+        {
+            var scope = new System.Management.ManagementScope(@"\\.\root\default");
+            scope.Connect();
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                scope,
+                new System.Management.ObjectQuery("SELECT SequenceNumber, Description, CreationTime FROM SystemRestore"));
+            using var results = searcher.Get();
+            foreach (System.Management.ManagementObject obj in results)
+            {
+                using (obj)
+                {
+                    uint seq = obj["SequenceNumber"] is uint s ? s : Convert.ToUInt32(obj["SequenceNumber"] ?? 0);
+                    string desc = obj["Description"]?.ToString() ?? "";
+                    DateTime? createdUtc = null;
+                    if (obj["CreationTime"] is string rawTime && !string.IsNullOrWhiteSpace(rawTime))
+                    {
+                        try { createdUtc = System.Management.ManagementDateTimeConverter.ToDateTime(rawTime).ToUniversalTime(); }
+                        catch (ArgumentOutOfRangeException) { }
+                    }
+                    points.Add(new RestorePointRecord(seq, desc, createdUtc));
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Debug("SystemRestore WMI query failed: " + ex.Message);
+            return false;
+        }
+    }
+
     public static async Task<(bool Created, string? Reason)> CreateRestorePointDetailedAsync(string description, CancellationToken cancellationToken = default)
     {
         if (!IsAdministrator()) return (false, "Admin required");
@@ -1592,6 +1723,9 @@ public static partial class StorageService
                 .Where(c => !char.IsControl(c))
                 .ToArray());
             if (string.IsNullOrWhiteSpace(safeDesc)) safeDesc = "CoreSpectre Before Deep Cleanup";
+
+            DateTime startedUtc = DateTime.UtcNow;
+            bool hadBeforeSnapshot = TryReadRestorePoints(out var beforePoints);
 
             string descData = Convert.ToBase64String(Encoding.Unicode.GetBytes(safeDesc));
             string psScript = $"$description = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{descData}')); " +
@@ -1605,7 +1739,15 @@ public static partial class StorageService
                 line => firstLine ??= line, cancellationToken, resetOnOutput: false);
             if (res.Cancelled) return (false, "Cancelled");
             if (res.TimedOut) return (false, "Restore point creation was not confirmed within 30 seconds");
-            return res.ExitCode == 0 ? (true, null) : (false, firstLine ?? $"ExitCode {res.ExitCode}");
+            if (res.ExitCode != 0) return (false, firstLine ?? $"ExitCode {res.ExitCode}");
+
+            if (hadBeforeSnapshot && TryReadRestorePoints(out var afterPoints) &&
+                !HasNewRestorePoint(beforePoints, afterPoints, startedUtc, safeDesc))
+            {
+                return (false, "Windows did not create a restore point (24h frequency limit or System Protection disabled)");
+            }
+
+            return (true, null);
         }
         catch (Exception ex) { Logger.Debug("StorageService.cs: " + ex.Message); return (false, ex.Message); }
     }

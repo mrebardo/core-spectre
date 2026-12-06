@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
 using CoreSpectre.Services;
@@ -409,6 +410,69 @@ public class StorageServiceTests
                 try { Process.GetProcessById(childPid).Kill(entireProcessTree: true); } catch { }
             }
         }
+    }
+
+    [Fact]
+    public async Task VerifyConnectedClientPid_MatchesCurrentProcess_AndRejectsDifferentPid()
+    {
+        string pipeName = $"CoreSpectre_Elev_{Guid.NewGuid():N}";
+        using var server = StorageService.CreateSecurePipeServer(pipeName);
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+
+        Task acceptTask = server.WaitForConnectionAsync();
+        await client.ConnectAsync(2000);
+        await acceptTask;
+
+        Assert.True(StorageService.VerifyConnectedClientPid(server, Environment.ProcessId, out uint actualPid));
+        Assert.Equal((uint)Environment.ProcessId, actualPid);
+        Assert.False(StorageService.VerifyConnectedClientPid(server, Environment.ProcessId + 1, out _));
+    }
+
+    [Fact]
+    public void HasNewRestorePoint_DetectsNewSequence_AndRejectsUnchangedSnapshot()
+    {
+        var t0 = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc);
+        var before = new[]
+        {
+            new StorageService.RestorePointRecord(10, "CoreSpectre Before Deep Cleanup", t0.AddHours(-3))
+        };
+
+        // Unchanged list simulates Checkpoint-Computer returning 0 after 24h silent skip
+        Assert.False(StorageService.HasNewRestorePoint(before, before, t0, "CoreSpectre Before Deep Cleanup"));
+
+        var afterNew = new[]
+        {
+            new StorageService.RestorePointRecord(10, "CoreSpectre Before Deep Cleanup", t0.AddHours(-3)),
+            new StorageService.RestorePointRecord(11, "CoreSpectre Before Deep Cleanup", t0.AddSeconds(5))
+        };
+        Assert.True(StorageService.HasNewRestorePoint(before, afterNew, t0, "CoreSpectre Before Deep Cleanup"));
+
+        // First restore point on a system with empty initial history
+        Assert.True(StorageService.HasNewRestorePoint([], [afterNew[1]], t0, "CoreSpectre Before Deep Cleanup"));
+    }
+
+    [Fact]
+    public void HasAdminCleanupStages_DetectsProtectedTargetsCorrectly()
+    {
+        var userOnly = new StorageCleanupOptions(
+            CleanTemp: true,
+            CleanSoftwareDistribution: false,
+            CleanLogsAndReports: true,
+            CleanDnsCache: true,
+            CleanRecycleBin: true,
+            CleanGpuShaderCache: true,
+            CleanBrowserCache: true,
+            CleanDismComponentCleanup: false,
+            CleanDismResetBase: false,
+            DisabledTargetKeys: new HashSet<string>(["win_temp", "wer", "cbs_logs"], StringComparer.OrdinalIgnoreCase));
+
+        Assert.False(StorageService.HasAdminCleanupStages(userOnly));
+
+        var withWinTemp = userOnly with { DisabledTargetKeys = new HashSet<string>(["wer", "cbs_logs"], StringComparer.OrdinalIgnoreCase) };
+        Assert.True(StorageService.HasAdminCleanupStages(withWinTemp));
+
+        var withDism = userOnly with { CleanDismComponentCleanup = true };
+        Assert.True(StorageService.HasAdminCleanupStages(withDism));
     }
 
     private static bool IsProcessExited(int pid)

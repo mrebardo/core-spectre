@@ -39,7 +39,7 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="20,0,0,0">
-                    <Button x:Name="BtnPurgeStandby" Style="{StaticResource BtnPill}" Click="BtnPurgeStandby_Click" Margin="0,0,8,0" VerticalAlignment="Center" ToolTip="Clear Windows Standby List (requires Administrator)">
+                    <Button x:Name="BtnPurgeStandby" Style="{StaticResource BtnPill}" Click="BtnPurgeStandby_Click" Margin="0,0,8,0" VerticalAlignment="Center" ToolTip="Clears Windows Standby List (requires Administrator). Useful when free RAM is low, but resets cached files/shaders — avoid right before launching a game.">
                         <TextBlock x:Name="BtnPurgeStandbyText" Text="Clear Standby" VerticalAlignment="Center"/>
                     </Button>
 

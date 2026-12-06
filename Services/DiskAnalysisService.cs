@@ -29,7 +29,7 @@ internal readonly record struct DiskScanEntry(int Id, int ParentId, string Name,
 }
 
 internal sealed record DiskScanSummary(string Root, uint VolumeSerial, DateTimeOffset CapturedUtc,
-    long SkippedEntries, long UnknownAllocations);
+    long SkippedEntries, long UnknownAllocations, IReadOnlyList<string>? Roots = null);
 
 internal readonly record struct DiskLiveEntry(string Name, long LogicalBytes, long AllocatedBytes, long FileCount, bool IsDirectory, bool IsDone);
 
@@ -40,6 +40,7 @@ internal sealed class DiskScanIndex
     private readonly DiskScanEntry[] _entries;
     private readonly int[] _firstChild;
     private readonly int[] _nextSibling;
+    private readonly Dictionary<int, string>? _rootPaths;
 
     public DiskScanIndex(DiskScanSummary summary, List<DiskScanEntry> entries)
     {
@@ -71,9 +72,20 @@ internal sealed class DiskScanIndex
             _nextSibling[id] = _firstChild[parent];
             _firstChild[parent] = id;
         }
+
+        if (summary.Roots is { Count: > 0 } roots)
+        {
+            _rootPaths = new Dictionary<int, string>(roots.Count);
+            int idx = 0;
+            foreach (int childId in Children(0))
+            {
+                if (idx < roots.Count) _rootPaths[childId] = roots[idx++];
+            }
+        }
     }
 
     public DiskScanSummary Summary { get; }
+    public bool IsMultiRoot => Summary.Roots != null;
     public int Count => _entries.Length;
     public DiskScanEntry this[int id] => _entries[id];
     public bool HasChildren(int id) => _firstChild[id] >= 0;
@@ -96,7 +108,72 @@ internal sealed class DiskScanIndex
         return string.Join('\\', parts);
     }
 
-    public string FullPath(int id) => Path.Combine(Summary.Root, RelativePath(id));
+    public string FullPath(int id)
+    {
+        if (id == 0 || _rootPaths == null) return Path.Combine(Summary.Root, RelativePath(id));
+        var parts = new Stack<string>();
+        int cur = id;
+        while (cur > 0)
+        {
+            if (_rootPaths.TryGetValue(cur, out string? rootPath))
+                return parts.Count == 0 ? rootPath : Path.Combine(rootPath, Path.Combine(parts.ToArray()));
+            parts.Push(_entries[cur].Name);
+            cur = _entries[cur].ParentId;
+        }
+        return Summary.Root;
+    }
+
+    public DiskScanIndex WithoutDeleted(IReadOnlySet<int> deletedIds, out Dictionary<int, int> idRemap)
+    {
+        idRemap = new Dictionary<int, int>(_entries.Length) { [0] = 0 };
+        if (deletedIds.Count == 0)
+        {
+            for (int i = 1; i < _entries.Length; i++) idRemap[i] = i;
+            return this;
+        }
+
+        var updated = (DiskScanEntry[])_entries.Clone();
+        foreach (int id in DiskScanResults.FilterTopLevelIds(this, deletedIds))
+        {
+            if (id <= 0 || id >= updated.Length) continue;
+            var removed = updated[id];
+            for (int p = removed.ParentId; p >= 0; p = updated[p].ParentId)
+            {
+                var anc = updated[p];
+                updated[p] = anc with
+                {
+                    LogicalBytes = Math.Max(0, anc.LogicalBytes - removed.LogicalBytes),
+                    AllocatedBytes = Math.Max(0, anc.AllocatedBytes - removed.AllocatedBytes),
+                    FileCount = Math.Max(0, anc.FileCount - removed.FileCount)
+                };
+            }
+        }
+
+        var kept = new List<DiskScanEntry>(_entries.Length) { updated[0] };
+        for (int id = 1; id < updated.Length; id++)
+        {
+            var entry = updated[id];
+            if (deletedIds.Contains(id) || !idRemap.TryGetValue(entry.ParentId, out int newParent))
+                continue;
+            int newId = kept.Count;
+            idRemap[id] = newId;
+            kept.Add(entry with { Id = newId, ParentId = newParent });
+        }
+
+        DiskScanSummary nextSummary = Summary;
+        if (_rootPaths != null)
+        {
+            var survivingRoots = new List<string>(_rootPaths.Count);
+            foreach (int childId in Children(0))
+            {
+                if (!deletedIds.Contains(childId) && _rootPaths.TryGetValue(childId, out string? rp))
+                    survivingRoots.Add(rp);
+            }
+            nextSummary = Summary with { Roots = survivingRoots };
+        }
+
+        return new DiskScanIndex(nextSummary, kept);
+    }
 }
 
 internal static class DiskAnalysisService
@@ -155,42 +232,97 @@ internal static class DiskAnalysisService
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     }
 
+    public static List<string> NormalizeAndDeduplicateRoots(IEnumerable<string> rawPaths)
+    {
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in rawPaths)
+        {
+            string clean = NormalizeLocalPath(raw);
+            string volume = Path.GetPathRoot(clean)!;
+            if (new DriveInfo(volume).DriveType is not (DriveType.Fixed or DriveType.Removable))
+                throw new IOException("Select a local fixed or removable drive.");
+            if (seen.Add(clean)) normalized.Add(clean);
+        }
+
+        if (normalized.Count <= 1) return normalized;
+
+        // Drop any folder already covered by a selected ancestor so nothing is scanned or counted twice.
+        var topLevel = new List<string>(normalized.Count);
+        foreach (string candidate in normalized)
+        {
+            bool covered = false;
+            foreach (string other in normalized)
+            {
+                if (string.Equals(candidate, other, StringComparison.OrdinalIgnoreCase)) continue;
+                string prefix = other.EndsWith('\\') ? other : other + '\\';
+                if (candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) topLevel.Add(candidate);
+        }
+        return topLevel;
+    }
+
     public static DiskScanSummary Scan(string root, Action<DiskScanEntry> accept, Action<DiskScanProgress>? report,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        ScanMany([root], accept, report, cancellationToken);
+
+    public static DiskScanSummary ScanMany(IReadOnlyList<string> rawRoots, Action<DiskScanEntry> accept,
+        Action<DiskScanProgress>? report, CancellationToken cancellationToken, bool isEn = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        root = NormalizeLocalPath(root);
-        string volume = Path.GetPathRoot(root)!;
-        if (new DriveInfo(volume).DriveType is not (DriveType.Fixed or DriveType.Removable))
-            throw new IOException("Select a local fixed or removable drive.");
+        var roots = NormalizeAndDeduplicateRoots(rawRoots);
+        if (roots.Count == 0) throw new ArgumentException("Select at least one local folder.", nameof(rawRoots));
 
-        // Validate every component of an explicitly selected folder before opening it.
-        for (string? ancestor = root; ancestor != null; ancestor = Path.GetDirectoryName(ancestor))
+        var volumes = new Dictionary<string, (uint Serial, bool Ntfs, HashSet<ulong>? KnownFiles)>(StringComparer.OrdinalIgnoreCase);
+        foreach (string rootPath in roots)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var attributes = File.GetAttributes(ancestor);
-            if ((attributes & FileAttributes.Directory) == 0 || (attributes & ExcludedAttributes) != 0)
-                throw new IOException("Select a directory that is not a link or offline location.");
+            // Validate every component of an explicitly selected folder before opening it.
+            for (string? ancestor = rootPath; ancestor != null; ancestor = Path.GetDirectoryName(ancestor))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var attributes = File.GetAttributes(ancestor);
+                if ((attributes & FileAttributes.Directory) == 0 || (attributes & ExcludedAttributes) != 0)
+                    throw new IOException("Select a directory that is not a link or offline location.");
+            }
+
+            string volume = Path.GetPathRoot(rootPath)!;
+            if (!volumes.ContainsKey(volume))
+            {
+                var fileSystem = new StringBuilder(32);
+                if (!GetVolumeInformation(volume, IntPtr.Zero, 0, out uint serial, out _, out _, fileSystem, (uint)fileSystem.Capacity))
+                    throw new Win32Exception(Marshal.GetLastPInvokeError());
+                bool isNtfs = fileSystem.ToString().Equals("NTFS", StringComparison.OrdinalIgnoreCase);
+                volumes[volume] = (serial, isNtfs, isNtfs ? new HashSet<ulong>() : null);
+            }
         }
 
-        var fileSystem = new StringBuilder(32);
-        if (!GetVolumeInformation(volume, IntPtr.Zero, 0, out uint serial, out _, out _, fileSystem, (uint)fileSystem.Capacity))
-            throw new Win32Exception(Marshal.GetLastPInvokeError());
-        bool ntfs = fileSystem.ToString().Equals("NTFS", StringComparison.OrdinalIgnoreCase);
+        bool multi = roots.Count > 1;
+        string summaryRoot = multi
+            ? (isEn ? $"Selected folders ({roots.Count})" : $"Выбранные папки ({roots.Count})")
+            : roots[0];
+        uint primarySerial = volumes[Path.GetPathRoot(roots[0])!].Serial;
+
         long totalExpectedBytes = 0;
-        if (string.Equals(root, Path.TrimEndingDirectorySeparator(volume), StringComparison.OrdinalIgnoreCase))
+        if (!multi)
         {
-            try
+            string volume = Path.GetPathRoot(roots[0])!;
+            if (string.Equals(roots[0], Path.TrimEndingDirectorySeparator(volume), StringComparison.OrdinalIgnoreCase))
             {
-                var di = new DriveInfo(volume);
-                if (di.IsReady) totalExpectedBytes = Math.Max(0, di.TotalSize - di.AvailableFreeSpace);
+                try
+                {
+                    var di = new DriveInfo(volume);
+                    if (di.IsReady) totalExpectedBytes = Math.Max(0, di.TotalSize - di.AvailableFreeSpace);
+                }
+                catch { }
             }
-            catch { }
         }
         report?.Invoke(default);
-        var knownFiles = ntfs ? new HashSet<ulong>() : null;
-        int classId = ntfs ? FileIdBothDirectoryInfo : FileFullDirectoryInfo;
-        int nameOffset = ntfs ? 104 : 68; // FILE_ID_BOTH_DIR_INFO / FILE_FULL_DIR_INFO
+
         int nextId = 1;
         long dirs = 0, files = 0, skipped = 0, unknown = 0, scannedBytes = 0;
         long lastProgress = Stopwatch.GetTimestamp();
@@ -199,7 +331,26 @@ internal static class DiskAnalysisService
         var buffer = new byte[64 * 1024];
         var pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
         var pending = new Stack<DirectoryWork>();
-        pending.Push(new DirectoryWork(0, null, root, root));
+        if (multi)
+        {
+            var virtualRoot = new DirectoryWork(0, null, summaryRoot, summaryRoot) { Visited = true };
+            pending.Push(virtualRoot);
+            var branchNodes = new List<DirectoryWork>(roots.Count);
+            foreach (string r in roots)
+            {
+                string displayName = Path.GetFileName(r);
+                if (string.IsNullOrEmpty(displayName)) displayName = r.TrimEnd('\\', ':');
+                var branch = new DirectoryWork(nextId++, virtualRoot, r, displayName);
+                topDirectories.Add(branch);
+                branchNodes.Add(branch);
+            }
+            for (int i = branchNodes.Count - 1; i >= 0; i--) pending.Push(branchNodes[i]);
+        }
+        else
+        {
+            pending.Push(new DirectoryWork(0, null, roots[0], roots[0]));
+        }
+
         try
         {
             IntPtr address = pin.AddrOfPinnedObject();
@@ -216,6 +367,11 @@ internal static class DiskAnalysisService
                     if (current.Parent?.Id == 0) ReportProgress(force: true);
                     continue;
                 }
+
+                string volKey = Path.GetPathRoot(current.Path)!;
+                var (_, ntfs, knownFiles) = volumes[volKey];
+                int classId = ntfs ? FileIdBothDirectoryInfo : FileFullDirectoryInfo;
+                int nameOffset = ntfs ? 104 : 68; // FILE_ID_BOTH_DIR_INFO / FILE_FULL_DIR_INFO
 
                 current.Visited = true;
                 pending.Push(current);
@@ -253,7 +409,7 @@ internal static class DiskAnalysisService
                                 long length = BinaryPrimitives.ReadInt64LittleEndian(row[40..]);
                                 long allocation = BinaryPrimitives.ReadInt64LittleEndian(row[48..]);
                                 ulong fileId = ntfs ? BinaryPrimitives.ReadUInt64LittleEndian(row[96..]) : 0;
-                                AddEntry(current, name, attributes, length, allocation, fileId);
+                                AddEntry(current, name, attributes, length, allocation, fileId, knownFiles);
                             }
                             if (advance == 0) break;
                             offset += advance;
@@ -264,7 +420,8 @@ internal static class DiskAnalysisService
 
                 if (failure != ErrorNoMoreFiles)
                 {
-                    if (current.Id == 0 && current.FileCount == 0 && pending.Peek() == current)
+                    if ((current.Id == 0 || (multi && current.Parent?.Id == 0 && roots.Count == 1)) &&
+                        current.FileCount == 0 && pending.Peek() == current)
                         throw new Win32Exception(failure);
                     current.Flags |= DiskEntryFlags.Incomplete | DiskEntryFlags.IncompleteListing;
                     skipped++;
@@ -273,11 +430,12 @@ internal static class DiskAnalysisService
 
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(force: true);
-            return new DiskScanSummary(root, serial, DateTimeOffset.UtcNow, skipped, unknown);
+            return new DiskScanSummary(summaryRoot, primarySerial, DateTimeOffset.UtcNow, skipped, unknown,
+                multi ? roots.ToArray() : null);
         }
         finally { pin.Free(); }
 
-        void AddEntry(DirectoryWork parent, string name, FileAttributes attrs, long length, long allocation, ulong id)
+        void AddEntry(DirectoryWork parent, string name, FileAttributes attrs, long length, long allocation, ulong id, HashSet<ulong>? knownFiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (name.IndexOfAny(['\\', '/', ':', '\0']) >= 0) throw new InvalidDataException("Invalid local entry name.");

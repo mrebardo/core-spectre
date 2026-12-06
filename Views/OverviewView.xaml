@@ -112,11 +112,11 @@
 
                     <!-- Clickable Metric Zone -->
                     <StackPanel x:Name="MetricDiskAction" Cursor="Hand" MouseLeftButtonDown="DiskCMetric_Click" ToolTip="Open drive in Windows Explorer" Background="Transparent">
-                        <TextBlock x:Name="DashDiskCVal" Text="0.0 GB" FontSize="36" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextPrimary}" Margin="0,10,0,6"/>
+                        <TextBlock x:Name="DashDiskCVal" Text="0.00 GB" FontSize="36" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextPrimary}" Margin="0,10,0,6"/>
                         <ProgressBar x:Name="DashDiskCProgress" Style="{StaticResource ProgressBarMonochrome}" Value="0" Maximum="100" Margin="0,4,0,10"/>
                     </StackPanel>
 
-                    <TextBlock x:Name="DashDiskCSub" Text="Free 0.0 of 0.0 GB" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}"/>
+                    <TextBlock x:Name="DashDiskCSub" Text="Free 0.00 of 0.00 GB" FontSize="12" Foreground="{DynamicResource BrushTextSecondary}"/>
                 </StackPanel>
             </Border>
         </Grid>
@@ -161,29 +161,7 @@
 
                         <Separator Background="{DynamicResource BrushBorderSubtle}" Margin="0,0,0,10"/>
 
-                        <!-- Row 2: Secondary Data Disk -->
-                        <Grid x:Name="DashDiskDRow" Margin="0,0,0,10" Cursor="Hand" MouseLeftButtonDown="DiskDMetric_Click" ToolTip="Click to open data drive in Windows Explorer">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-
-                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
-                                <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                    <Path Data="{StaticResource IconHardDrive}" Width="13" Height="13" Fill="{DynamicResource BrushTextSecondary}" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                                    <TextBlock x:Name="DashDiskDTitle" Text="Data Drive" FontSize="12.5" FontWeight="Medium" Foreground="{DynamicResource BrushTextPrimary}" VerticalAlignment="Center"/>
-                                </StackPanel>
-                                <TextBlock x:Name="DashDiskDText" Text="Free: 0.0 GB" FontSize="11" Foreground="{DynamicResource BrushTextMuted}" Margin="21,0,0,0" TextWrapping="Wrap"/>
-                            </StackPanel>
-
-                            <Border Grid.Column="1" Background="{DynamicResource BrushBgInner}" BorderBrush="{DynamicResource BrushBorderSubtle}" BorderThickness="1" CornerRadius="6" Padding="8,4" VerticalAlignment="Center">
-                                <TextBlock x:Name="DashDiskDBadge" Text="Data Drive" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource BrushTextSecondary}"/>
-                            </Border>
-                        </Grid>
-
-                        <Separator x:Name="DashDiskDSep" Background="{DynamicResource BrushBorderSubtle}" Margin="0,0,0,10"/>
-
-                        <!-- Row 3: GPU Sensor Row (when supported) -->
+                        <!-- Row 2: GPU Sensor Row (when supported) -->
                         <Grid x:Name="DashGpuRow" Margin="0,0,0,10" Visibility="Collapsed">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>

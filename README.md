@@ -50,7 +50,7 @@ CoreSpectre provides real-time system monitoring, dual-engine memory and CPU opt
 ### Architecture & Reliability
 - **Modular Structure:** Decoupled UserControls (`OverviewView`, `PurgeView`, `StorageView`, `GamesView`, `SettingsView`) and dedicated system services.
 - **Thread-Safe Rotating Logging:** Comprehensive diagnostics at `%LOCALAPPDATA%\CoreSpectre\logs\app.log` and `crash_log.txt` with automatic 1 MB rotation (`.old`).
-- **Encrypted-Checksum `.csb` Backups & Diagnostics Export:** Save/load SHA-256 verified settings backups (with HKCU `.csb` double-click file association) and export system diagnostic reports.
+- **Checksum-Verified `.csb` Backups & Diagnostics Export:** Save/load settings backups protected by a SHA-256 checksum that detects accidental corruption (the checksum is unkeyed, so it is not encryption and does not protect against deliberate tampering), with HKCU `.csb` double-click file association, and export system diagnostic reports.
 - **Automated Unit Testing:** Dedicated xUnit test suite (`CoreSpectre.Tests`) validating size calculations, safety defaults, protected process guards, settings/backup integrity, game detection, launcher exclusions, and UI resource loading.
 
 ---
