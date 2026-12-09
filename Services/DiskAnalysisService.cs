@@ -379,11 +379,29 @@ internal static class DiskAnalysisService
                 ReportProgress();
                 using var directory = Open(current.Path, ListDirectory | ReadAttributes);
                 int failure = directory.IsInvalid ? Marshal.GetLastPInvokeError() : 0;
+                FileAttributes? fallbackAttributes = null;
                 if (!directory.IsInvalid && !GetFileInformationByHandleEx(directory, FileAttributeTagInfo, address, 8))
+                {
                     failure = Marshal.GetLastPInvokeError();
+                    // FAT32/exFAT drivers do not implement FileAttributeTagInfo and answer with
+                    // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50) or ERROR_INVALID_PARAMETER (87).
+                    // On those volumes read the directory attributes by path instead of failing the scan.
+                    if (!ntfs && failure is 1 or 50 or 87)
+                    {
+                        try
+                        {
+                            fallbackAttributes = File.GetAttributes(current.Path);
+                            failure = 0;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        {
+                            failure = 5;
+                        }
+                    }
+                }
                 if (failure == 0)
                 {
-                    var actual = (FileAttributes)BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+                    var actual = fallbackAttributes ?? (FileAttributes)BinaryPrimitives.ReadUInt32LittleEndian(buffer);
                     if ((actual & FileAttributes.Directory) == 0 || (actual & ExcludedAttributes) != 0) failure = 5;
                 }
                 if (failure == 0)

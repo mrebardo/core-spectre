@@ -958,9 +958,14 @@ public partial class DiskAnalysisView : UserControl
             menu.Items.Add(new Separator());
 
             var deletable = GetDeletableTopLevelIds(index, selected);
-            string deleteLabel = deletable.Count <= 1
-                ? L("Move to Recycle Bin", "Удалить в Корзину")
-                : L($"Move {deletable.Count} items to Recycle Bin", $"Удалить в Корзину ({deletable.Count})");
+            bool permanentDelete = deletable.Any(id => LacksRecycleBin(index.FullPath(id)));
+            string deleteLabel = permanentDelete
+                ? (deletable.Count <= 1
+                    ? L("Delete permanently", "Удалить безвозвратно")
+                    : L($"Delete {deletable.Count} items permanently", $"Удалить безвозвратно ({deletable.Count})"))
+                : (deletable.Count <= 1
+                    ? L("Move to Recycle Bin", "Удалить в Корзину")
+                    : L($"Move {deletable.Count} items to Recycle Bin", $"Удалить в Корзину ({deletable.Count})"));
             var deleteItem = AddItem(deleteLabel, () => _ = DeleteSelectedAsync());
             deleteItem.IsEnabled = deletable.Count > 0 && !_deleting && !IsScanning;
         }
@@ -1115,6 +1120,26 @@ public partial class DiskAnalysisView : UserControl
         return false;
     }
 
+    /// <summary>
+    /// True when the path is on a drive without a Windows Recycle Bin (removable or network),
+    /// so a "move to Recycle Bin" request would delete the item permanently.
+    /// </summary>
+    internal static bool LacksRecycleBin(string path)
+    {
+        try
+        {
+            string? root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root)) return false;
+            if (root.StartsWith(@"\\", StringComparison.Ordinal)) return true;
+            var type = new DriveInfo(root).DriveType;
+            return type is DriveType.Removable or DriveType.Network;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static List<int> GetDeletableTopLevelIds(DiskScanIndex index, IReadOnlyList<TableRow> selected)
     {
         var topLevel = DiskScanResults.FilterTopLevelIds(index, selected.Where(r => !r.IsLive).Select(r => r.Id));
@@ -1135,18 +1160,28 @@ public partial class DiskAnalysisView : UserControl
         }
 
         long bytes = DiskScanResults.SumLogicalBytes(index, deletableIds);
+        bool permanent = deletableIds.Any(id => LacksRecycleBin(index.FullPath(id)));
         if (ShowConfirmDialogAsync != null)
         {
-            string title = L("Move to Recycle Bin", "Удаление в Корзину");
+            string title = permanent
+                ? L("Delete permanently", "Безвозвратное удаление")
+                : L("Move to Recycle Bin", "Удаление в Корзину");
             string details = deletableIds.Count == 1
                 ? index.FullPath(deletableIds[0])
                 : string.Join("\n", deletableIds.Take(3).Select(id => "• " + index[id].Name)) +
                   (deletableIds.Count > 3 ? L($"\n…and {deletableIds.Count - 3} more", $"\n…и ещё {deletableIds.Count - 3}") : "");
-            string msg = L(
-                $"Move {deletableIds.Count} item(s) ({StorageService.FormatBytes(bytes)}) to the Windows Recycle Bin?\n\n{details}",
-                $"Переместить выбранные объекты ({deletableIds.Count} шт., {StorageService.FormatBytes(bytes)}) в Корзину Windows?\n\n{details}");
+            string msg = permanent
+                ? L(
+                    $"{deletableIds.Count} item(s) ({StorageService.FormatBytes(bytes)}) are on a removable or network drive that has no Recycle Bin. They will be deleted PERMANENTLY and cannot be restored.\n\n{details}",
+                    $"Выбранные объекты ({deletableIds.Count} шт., {StorageService.FormatBytes(bytes)}) находятся на съёмном или сетевом диске, где нет Корзины. Они будут удалены БЕЗВОЗВРАТНО, восстановить их будет нельзя.\n\n{details}")
+                : L(
+                    $"Move {deletableIds.Count} item(s) ({StorageService.FormatBytes(bytes)}) to the Windows Recycle Bin?\n\n{details}",
+                    $"Переместить выбранные объекты ({deletableIds.Count} шт., {StorageService.FormatBytes(bytes)}) в Корзину Windows?\n\n{details}");
 
-            bool confirmed = await ShowConfirmDialogAsync(title, msg, L("Move to Recycle Bin", "В Корзину"), L("Cancel", "Отмена"), "IconTrash");
+            string confirmText = permanent
+                ? L("Delete permanently", "Удалить безвозвратно")
+                : L("Move to Recycle Bin", "В Корзину");
+            bool confirmed = await ShowConfirmDialogAsync(title, msg, confirmText, L("Cancel", "Отмена"), "IconTrash");
             if (!confirmed || _stopped || IsScanning) return;
         }
 
@@ -1154,7 +1189,9 @@ public partial class DiskAnalysisView : UserControl
         UpdateControls();
         try
         {
-            ReportStatus(L($"Moving {deletableIds.Count} item(s) to Recycle Bin…", $"Перемещение в Корзину ({deletableIds.Count})…"));
+            ReportStatus(permanent
+                ? L($"Deleting {deletableIds.Count} item(s)…", $"Удаление ({deletableIds.Count})…")
+                : L($"Moving {deletableIds.Count} item(s) to Recycle Bin…", $"Перемещение в Корзину ({deletableIds.Count})…"));
             var targets = deletableIds.Select(id => (Id: id, Path: index.FullPath(id), IsDir: index[id].IsDirectory)).ToList();
 
             var deletedIds = await Task.Run(() =>
@@ -1198,18 +1235,27 @@ public partial class DiskAnalysisView : UserControl
             _showingSelectionStatus = false;
             if (deletedIds.Count == 0)
             {
-                ReportStatus(L("Could not move selected items to Recycle Bin (in use or Administrator rights required).",
-                    "Не удалось удалить выбранные объекты в Корзину (заняты или нужны права администратора)."));
+                ReportStatus(permanent
+                    ? L("Could not delete selected items (in use or Administrator rights required).",
+                        "Не удалось удалить выбранные объекты (заняты или нужны права администратора).")
+                    : L("Could not move selected items to Recycle Bin (in use or Administrator rights required).",
+                        "Не удалось удалить выбранные объекты в Корзину (заняты или нужны права администратора)."));
             }
             else if (failed > 0)
             {
-                ReportStatus(L($"Moved {deletedIds.Count} item(s) to Recycle Bin; skipped {failed} (locked or protected).",
-                    $"Перемещено в Корзину: {deletedIds.Count}, пропущено: {failed} (заняты или защищены)."));
+                ReportStatus(permanent
+                    ? L($"Deleted {deletedIds.Count} item(s) permanently; skipped {failed} (locked or protected).",
+                        $"Удалено безвозвратно: {deletedIds.Count}, пропущено: {failed} (заняты или защищены).")
+                    : L($"Moved {deletedIds.Count} item(s) to Recycle Bin; skipped {failed} (locked or protected).",
+                        $"Перемещено в Корзину: {deletedIds.Count}, пропущено: {failed} (заняты или защищены)."));
             }
             else
             {
-                ReportStatus(L($"Moved {deletedIds.Count} item(s) to Recycle Bin.",
-                    $"Перемещено в Корзину: {deletedIds.Count}."));
+                ReportStatus(permanent
+                    ? L($"Deleted {deletedIds.Count} item(s) permanently.",
+                        $"Удалено безвозвратно: {deletedIds.Count}.")
+                    : L($"Moved {deletedIds.Count} item(s) to Recycle Bin.",
+                        $"Перемещено в Корзину: {deletedIds.Count}."));
             }
         }
         finally

@@ -12,7 +12,7 @@
         </Grid.RowDefinitions>
 
         <!-- Header with Title, .csb Backup and Reset Defaults Button -->
-        <Grid Grid.Row="0" Margin="0,0,0,16">
+        <Grid x:Name="SettingsHeaderGrid" Grid.Row="0" Margin="0,0,0,16">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="Auto"/>
@@ -247,6 +247,9 @@
                                     <TextBlock x:Name="TxtAutoGamePriorityStatus" Text="Enabled" FontSize="12" FontWeight="SemiBold"/>
                                 </Button>
                             </Grid>
+
+                            <!-- Game automation rows are built in code (SettingsView.GameAutomation.cs) -->
+                            <StackPanel x:Name="GameAutomationPanel" Margin="0,0,0,4"/>
 
                             <Separator Background="{DynamicResource BrushBorderSubtle}" Margin="0,0,0,16"/>
 

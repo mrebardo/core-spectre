@@ -177,6 +177,8 @@ public partial class SettingsView : UserControl
         }
 
         UpdateStickyHeader();
+
+        BuildGameAutomation();
     }
 
     private void UpdateAutoRamHeading()
@@ -197,6 +199,7 @@ public partial class SettingsView : UserControl
             _use12HourTime = settings.Use12HourTime;
             _autoRamEnabled = settings.AutoRamPurge;
             _autoGamePriorityEnabled = settings.AutoGamePriority;
+            BindGameAutomation(settings);
             _runAtStartup = settings.RunAtStartup;
             _enableGlobalHotkeys = settings.EnableGlobalHotkeys;
             _enableThresholdAlerts = settings.EnableThresholdAlerts;
@@ -564,9 +567,25 @@ public partial class SettingsView : UserControl
         UpdateStickyHeader();
     }
 
+    /// <summary>
+    /// The accordions live inside the ScrollViewer and are as wide as its viewport, while the page header and the floating
+    /// sticky bar sit outside it and used to span the whole width, including the scrollbar. Give them the same right
+    /// margin as the scrollbar takes, so everything lines up with the accordions.
+    /// </summary>
+    private void UpdateRightGutter()
+    {
+        if (SettingsScrollViewer == null || StickyAccordionBar == null || SettingsHeaderGrid == null) return;
+        if (SettingsScrollViewer.ViewportWidth <= 0) return; // not laid out yet
+
+        double gutter = Math.Max(0, SettingsScrollViewer.ActualWidth - SettingsScrollViewer.ViewportWidth);
+        StickyAccordionBar.Margin = new Thickness(0, 0, gutter, 0);
+        SettingsHeaderGrid.Margin = new Thickness(0, 0, gutter, 16);
+    }
+
     private void UpdateStickyHeader()
     {
         if (StickyAccordionBar == null || SettingsScrollViewer == null) return;
+        UpdateRightGutter();
 
         _stickyExpander = null;
         foreach (var exp in new[] { ExpCustom, ExpMonitor, ExpSysInfo })
@@ -927,12 +946,22 @@ public partial class SettingsView : UserControl
             _ = ChangeStartupEntryAsync(entry, remove: true);
     }
 
+    /// <summary>
+    /// Blocks clicks and dims the list while a startup entry is being changed. The list is deliberately NOT disabled:
+    /// a disabled ListBox falls back to the default Windows template (white background and border), which broke the design.
+    /// </summary>
+    private void SetStartupBusy(bool busy)
+    {
+        StartupList.IsHitTestVisible = !busy;
+        StartupList.Opacity = busy ? 0.55 : 1.0;
+    }
+
     private async Task ChangeStartupEntryAsync(StartupEntry entry, bool remove)
     {
         if (_startupChanging) return;
         _startupChanging = true;
         _startupRefreshVersion++;
-        StartupList.IsEnabled = false;
+        SetStartupBusy(true);
         try
         {
             bool isEn = LocalizationService.IsEnglish;
@@ -944,7 +973,7 @@ public partial class SettingsView : UserControl
         {
             _startupChanging = false;
             await RefreshStartupListAsync();
-            StartupList.IsEnabled = true;
+            SetStartupBusy(false);
         }
     }
 

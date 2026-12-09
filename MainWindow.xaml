@@ -142,6 +142,7 @@
                 <views:StorageView x:Name="ViewStorage" Visibility="Collapsed"/>
                 <views:GamesView x:Name="ViewGames" Visibility="Collapsed"/>
                 <views:SettingsView x:Name="ViewSettings" Visibility="Collapsed"/>
+                <views:TweaksView x:Name="ViewTweaks" Visibility="Collapsed"/>
             </Grid>
         </Grid>
 

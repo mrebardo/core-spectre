@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private bool _isClosing;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource _automaticBoost = new();
+    private readonly GameAutomationService _gameAutomation = new(TweakService.Default);
     private Task? _telemetryTask;
     private TelemetrySnapshot? _lastSample;
     private DiskInfo? _lastWatchedInfo;
@@ -173,6 +174,7 @@ public partial class MainWindow : Window
         ViewStorage.OnStatusChanged += msg => StatusFooterText.Text = msg;
         ViewStorage.OnCleanupCompleted += () => UpdateTelemetry();
         ViewStorage.ShowConfirmDialogAsync = ShowModernConfirmDialogAsync;
+        ViewTweaks.ShowConfirmDialogAsync = ShowModernConfirmDialogAsync;
 
         // Games View
         ViewGames.OnBoostPriorityRequested += () => _ = ExecuteGameBoostAsync();
@@ -184,6 +186,10 @@ public partial class MainWindow : Window
             SaveCurrentUserSettings();
         };
         ViewGames.OnStatusChanged += msg => StatusFooterText.Text = msg;
+
+        // Tweaks View
+        ViewTweaks.OnStatusChanged += msg => StatusFooterText.Text = msg;
+        ViewSettings.OnGameAutomationChanged += SaveCurrentUserSettings;
 
         // Settings View
         ViewSettings.OnLanguageChanged += lang => SetLanguage(lang);
@@ -390,6 +396,11 @@ public partial class MainWindow : Window
             var customGames = _settings.CustomGameProcesses?.ToArray() ?? Array.Empty<string>();
             var whitelist = _settings.ProcessWhitelist?.ToArray() ?? Array.Empty<string>();
             bool autoBoostGames = _autoGamePriorityEnabled;
+            var gameAutomation = new GameAutomationSettings(
+                _settings.GameAutoWindowsGameMode,
+                _settings.GameDisableMouseAccelInShooters,
+                _settings.GameDisableStickyKeys,
+                _settings.CustomShooterProcesses?.ToArray() ?? Array.Empty<string>());
             var autoBoostToken = _automaticBoost.Token;
             bool checkMinecraft = !_mcXmxWarned;
             bool isMainVisible = IsVisible && WindowState != WindowState.Minimized;
@@ -397,7 +408,7 @@ public partial class MainWindow : Window
             int activeTab = _currentTabIndex;
             bool sampleSensors = isHudVisible || (isMainVisible && activeTab == 0);
             bool sampleExtMem = isMainVisible && activeTab == 1;
-            bool scanGames = autoBoostGames || isMainVisible || isHudVisible;
+            bool scanGames = autoBoostGames || isMainVisible || isHudVisible || gameAutomation.AnyEnabled;
 
             var telemetryTask = Task.Run(() =>
             {
@@ -420,6 +431,9 @@ public partial class MainWindow : Window
                 var watchedInfo = StorageService.GetDriveInfo(watchedLetter);
                 string cpuName = HardwareTelemetry.GetProcessorName();
                 int physCores = HardwareTelemetry.GetPhysicalCoreCount();
+
+                // Also runs with an empty list, so options switched off mid-game put everything back.
+                _gameAutomation.Update(activeGames, gameAutomation);
 
                 if (activeGames.Count > 0)
                 {
@@ -676,6 +690,7 @@ public partial class MainWindow : Window
         ViewStorage.ApplyLanguage(_currentLanguage);
         ViewGames.ApplyLanguage(_currentLanguage);
         ViewSettings.ApplyLanguage(_currentLanguage);
+        ViewTweaks.ApplyLanguage(_currentLanguage);
         UpdateTelemetry();
     }
 
@@ -1617,13 +1632,14 @@ public partial class MainWindow : Window
             },
             ["storage"] = new() { Key = "storage", TagIndex = 2, EnTitle = storageTitleEn, RuTitle = storageTitleRu, IconKey = "IconHardDrive" },
             ["games"] = new() { Key = "games", TagIndex = 3, EnTitle = "Game Mode", RuTitle = "Игровой модуль", IconKey = "IconGamepad" },
+            ["tweaks"] = new() { Key = "tweaks", TagIndex = 5, EnTitle = "Tweaks", RuTitle = "Твики", IconKey = "IconSlidersHorizontal" },
             ["settings"] = new() { Key = "settings", TagIndex = 4, EnTitle = "Settings", RuTitle = "Настройки", IconKey = "IconGear" }
         };
 
         _activeTabs.Clear();
         _vaultTabs.Clear();
 
-        var savedActive = _settings.ActiveTabs ?? new List<string> { "overview", "ram", "storage", "games", "settings" };
+        var savedActive = _settings.ActiveTabs ?? new List<string> { "overview", "ram", "storage", "games", "tweaks", "settings" };
         foreach (var key in savedActive)
         {
             if (allKnownTabs.TryGetValue(key, out var tab))
@@ -1662,6 +1678,14 @@ public partial class MainWindow : Window
 
     private void RebuildNavPills()
     {
+        // "Settings" always stays at the bottom of the navigation, whatever the saved or dragged order was.
+        var settingsTab = _activeTabs.FirstOrDefault(t => t.Key == "settings");
+        if (settingsTab != null && _activeTabs[_activeTabs.Count - 1] != settingsTab)
+        {
+            _activeTabs.Remove(settingsTab);
+            _activeTabs.Add(settingsTab);
+        }
+
         if (NavPillsContainer == null) return;
         FinishTabDrag(commit: false);
         NavPillsContainer.Children.Clear();
@@ -1808,6 +1832,8 @@ public partial class MainWindow : Window
         ViewStorage.Visibility = index == 2 ? Visibility.Visible : Visibility.Collapsed;
         ViewGames.Visibility = index == 3 ? Visibility.Visible : Visibility.Collapsed;
         ViewSettings.Visibility = index == 4 ? Visibility.Visible : Visibility.Collapsed;
+        ViewTweaks.Visibility = index == 5 ? Visibility.Visible : Visibility.Collapsed;
+        if (index == 5) ViewTweaks.Refresh();
 
         ApplyCachedTelemetryToActiveTab();
         if (index is 0 or 1)
@@ -2146,6 +2172,7 @@ public partial class MainWindow : Window
         DisposeWhenCompleted(_lifetime, _telemetryTask);
         SaveCurrentUserSettings();
         GameBoostService.RestoreAllGamePriorities();
+        _gameAutomation.RestoreAll();
         MemoryService.RestoreBackgroundProcesses();
         _telemetryTimer.Stop();
         _clockTimer.Stop();

@@ -207,9 +207,14 @@ public static class StartupService
                 string flag = enable ? "/enable" : "/disable";
                 var res = ChangeScheduledTask(entry, "/change", flag);
                 if (res.TimedOut) return ScheduledTaskTimedOut(isEn);
-                if (res.ExitCode == 0)
-                    return new StartupOperationResult(true, isEn ? "Scheduled task updated." : "Задача планировщика обновлена.");
-                return new StartupOperationResult(false, isEn ? "Administrator privileges may be required for this task." : "Возможно, требуются права администратора для этой задачи.");
+                string okMessage = isEn ? "Scheduled task updated." : "Задача планировщика обновлена.";
+                if (res.ExitCode == 0) return new StartupOperationResult(true, okMessage);
+
+                // Normal rights were not enough: ask Windows for administrator rights (UAC prompt) and run the same command.
+                if (!StorageService.IsAdministrator())
+                    return RunTaskCommandElevated(entry, "/change", flag, isEn, okMessage);
+
+                return new StartupOperationResult(false, isEn ? "Could not change the scheduled task." : "Не удалось изменить задачу планировщика.");
             }
             catch (Exception ex)
             {
@@ -219,10 +224,7 @@ public static class StartupService
 
         if (entry.Hive == RegistryHive.LocalMachine && !StorageService.IsAdministrator())
         {
-            string reason = isEn
-                ? "Skipped: administrator privileges required."
-                : "Пропущено: нужны права администратора.";
-            return new StartupOperationResult(false, reason);
+            return SetMachineEntryElevated(entry, enable, isEn);
         }
 
         try
@@ -255,9 +257,13 @@ public static class StartupService
             {
                 var res = ChangeScheduledTask(entry, "/delete", "/f");
                 if (res.TimedOut) return ScheduledTaskTimedOut(isEn);
-                if (res.ExitCode == 0)
-                    return new StartupOperationResult(true, isEn ? $"Removed task '{entry.Name}'." : $"Задача '{entry.Name}' удалена.");
-                return new StartupOperationResult(false, isEn ? "Failed to delete scheduled task (admin required?)." : "Не удалось удалить задачу (возможно, нужны права админа).");
+                string okMessage = isEn ? $"Removed task '{entry.Name}'." : $"Задача '{entry.Name}' удалена.";
+                if (res.ExitCode == 0) return new StartupOperationResult(true, okMessage);
+
+                if (!StorageService.IsAdministrator())
+                    return RunTaskCommandElevated(entry, "/delete", "/f", isEn, okMessage);
+
+                return new StartupOperationResult(false, isEn ? "Failed to delete the scheduled task." : "Не удалось удалить задачу.");
             }
             catch (Exception ex)
             {
@@ -267,10 +273,7 @@ public static class StartupService
 
         if (entry.Hive == RegistryHive.LocalMachine && !StorageService.IsAdministrator())
         {
-            string reason = isEn
-                ? "Skipped: administrator privileges required."
-                : "Пропущено: нужны права администратора.";
-            return new StartupOperationResult(false, reason);
+            return DeleteMachineEntryElevated(entry, isEn);
         }
 
         try
@@ -287,6 +290,115 @@ public static class StartupService
             }
 
             return new StartupOperationResult(true, isEn ? $"Removed '{entry.Name}' from startup." : $"'{entry.Name}' удален из автозапуска.");
+        }
+        catch (Exception ex)
+        {
+            return new StartupOperationResult(false, ex.Message);
+        }
+    }
+
+    // ---- Administrator rights on demand --------------------------------------------------------------------------
+
+    private readonly record struct ElevatedRunResult(bool Cancelled, bool TimedOut, int ExitCode);
+
+    private static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
+
+    /// <summary>Starts a program with the Windows administrator prompt (UAC) and waits for it to finish.</summary>
+    private static ElevatedRunResult RunElevated(string fileName, string arguments, int timeoutMs = 120_000)
+    {
+        var psi = new ProcessStartInfo(fileName, arguments)
+        {
+            UseShellExecute = true,
+            Verb = "runas",
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+
+        try
+        {
+            using Process? process = Process.Start(psi);
+            if (process == null) return new ElevatedRunResult(false, false, -1);
+            if (!process.WaitForExit(timeoutMs)) return new ElevatedRunResult(false, true, -1);
+            return new ElevatedRunResult(false, false, process.ExitCode);
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            // ERROR_CANCELLED: the user pressed "No" in the UAC prompt.
+            return new ElevatedRunResult(true, false, -1);
+        }
+    }
+
+    private static StartupOperationResult ElevationDeclined(bool isEn) => new(false, isEn
+        ? "Cancelled: administrator permission was not granted."
+        : "Отменено: права администратора не предоставлены.");
+
+    private static StartupOperationResult ElevatedTimedOut(bool isEn) => new(false, isEn
+        ? "The administrator action timed out; refresh to check the current state."
+        : "Время ожидания действия администратора истекло; обновите список, чтобы проверить состояние.");
+
+    private static StartupOperationResult RunTaskCommandElevated(StartupEntry entry, string action, string flag, bool isEn, string okMessage)
+    {
+        string arguments = $"{action} /tn {Quote(entry.TaskFullPath)} {flag}";
+        ElevatedRunResult run = RunElevated(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), arguments);
+        if (run.Cancelled) return ElevationDeclined(isEn);
+        if (run.TimedOut) return ElevatedTimedOut(isEn);
+        if (run.ExitCode == 0) return new StartupOperationResult(true, okMessage);
+
+        return new StartupOperationResult(false, isEn
+            ? $"Windows refused the change even with administrator rights (code {run.ExitCode})."
+            : $"Windows отклонила изменение даже с правами администратора (код {run.ExitCode}).");
+    }
+
+    /// <summary>Turns a machine-wide (HKLM) startup entry on or off through an administrator prompt.</summary>
+    private static StartupOperationResult SetMachineEntryElevated(StartupEntry entry, bool enable, bool isEn)
+    {
+        try
+        {
+            byte[]? existing;
+            using (RegistryKey? approvedRead = Registry.LocalMachine.OpenSubKey(entry.ApprovedSubKey, writable: false))
+            {
+                existing = approvedRead?.GetValue(entry.Name) as byte[];
+            }
+
+            byte[] stateBytes = existing != null && existing.Length >= 12 ? (byte[])existing.Clone() : new byte[12];
+            stateBytes[0] = enable ? (byte)0x02 : (byte)0x03;
+
+            string arguments = $"add {Quote(@"HKLM\" + entry.ApprovedSubKey)} /v {Quote(entry.Name)} /t REG_BINARY /d {Convert.ToHexString(stateBytes)} /f";
+            ElevatedRunResult run = RunElevated(Path.Combine(Environment.SystemDirectory, "reg.exe"), arguments);
+            if (run.Cancelled) return ElevationDeclined(isEn);
+            if (run.TimedOut) return ElevatedTimedOut(isEn);
+
+            // Trust the registry itself rather than the exit code.
+            using RegistryKey? approvedCheck = Registry.LocalMachine.OpenSubKey(entry.ApprovedSubKey, writable: false);
+            bool applied = approvedCheck?.GetValue(entry.Name) is byte[] now && now.Length > 0 && now[0] == stateBytes[0];
+            return applied
+                ? new StartupOperationResult(true, isEn ? "Startup entry updated." : "Элемент автозагрузки обновлен.")
+                : new StartupOperationResult(false, isEn ? "The startup entry was not changed." : "Элемент автозагрузки не изменился.");
+        }
+        catch (Exception ex)
+        {
+            return new StartupOperationResult(false, ex.Message);
+        }
+    }
+
+    /// <summary>Removes a machine-wide (HKLM) startup entry through a single administrator prompt.</summary>
+    private static StartupOperationResult DeleteMachineEntryElevated(StartupEntry entry, bool isEn)
+    {
+        try
+        {
+            string inner =
+                $"reg delete {Quote(@"HKLM\" + entry.RunSubKey)} /v {Quote(entry.Name)} /f & " +
+                $"reg delete {Quote(@"HKLM\" + entry.ApprovedSubKey)} /v {Quote(entry.Name)} /f";
+
+            ElevatedRunResult run = RunElevated(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c \"" + inner + "\"");
+            if (run.Cancelled) return ElevationDeclined(isEn);
+            if (run.TimedOut) return ElevatedTimedOut(isEn);
+
+            // The second command fails harmlessly when there is no StartupApproved value, so check the real result.
+            using RegistryKey? runCheck = Registry.LocalMachine.OpenSubKey(entry.RunSubKey, writable: false);
+            bool removed = runCheck?.GetValue(entry.Name) == null;
+            return removed
+                ? new StartupOperationResult(true, isEn ? $"Removed '{entry.Name}' from startup." : $"'{entry.Name}' удален из автозапуска.")
+                : new StartupOperationResult(false, isEn ? "The startup entry was not removed." : "Элемент автозагрузки не удалён.");
         }
         catch (Exception ex)
         {

@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.4.0] - 2026-12-09
+
+### Added
+- **Windows Tweaks tab (`TweaksView`, `TweakService`):** Nine reversible per-user tweaks (Windows Game Mode, background game recording, mouse acceleration, Sticky Keys shortcut, file extensions, hidden files, advertising ID, menu delay, desktop startup delay) grouped by topic, with on/off switches that show the real registry state. Originals are saved to `tweaks-backup.json` before the first change and restored exactly on revert; writes are verified by reading them back and rolled back on failure. All values live under `HKEY_CURRENT_USER`, so no administrator rights are needed.
+- **Immediate effect and Restart Explorer (`TweakSystemNotifier`):** Mouse acceleration, Sticky Keys and menu delay are applied through `SystemParametersInfo` without signing out. A **Restart Explorer** button appears only while a File Explorer tweak differs from what the running Explorer has loaded and restarts the shell cleanly (saving desktop icon positions).
+- **Game automation (`GameAutomationService`, Settings → Game automation):** Optionally turns on Windows Game Mode when a game starts, turns off mouse acceleration while a shooter is running (built-in list of well-known shooters plus a custom list) and turns off the Sticky Keys shortcut in every game, restoring both afterwards. Values the user already had are never touched.
+- **Disk Analyzer: multi-folder scans and safe deletion:** Several folders can be scanned at once; results have a context menu (open in Explorer, properties, copy path, select all, clear selection, delete). Deleted items go to the Recycle Bin, and on removable and network drives (no Recycle Bin) the menu and confirmation clearly say the deletion is permanent. Protected system locations cannot be deleted.
+- **Restore point verification:** Cleanup now confirms through WMI that a new System Restore point really exists before continuing.
+- **Tests:** `TweakServiceTests` and `GameAutomationServiceTests` cover apply/revert/rollback, backups surviving restarts, read-back verification, game session handling and shooter detection.
+
+### Changed
+- **Startup Manager asks for administrator permission:** Machine-wide (`HKLM`) startup entries and scheduled tasks are now changed through a UAC prompt when normal rights are not enough, instead of only reporting that administrator rights are needed. Declining the prompt changes nothing.
+- **Settings layout:** The page header and the floating section bar are now exactly as wide as the accordions (they no longer extend over the scrollbar). **Settings** always stays at the bottom of the navigation.
+
+### Fixed
+- **Disk Analyzer on FAT32 drives:** Scanning a FAT32 flash drive failed with "The parameter is incorrect" because those drivers do not support the directory attribute query; attributes are now read by path on non-NTFS volumes.
+- **Startup Manager visual glitch:** The list no longer turns white and loses its styling while an entry is being changed (it was being disabled, which fell back to the default Windows template); it now only blocks clicks and dims briefly.
+
+---
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

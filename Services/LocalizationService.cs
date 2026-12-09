@@ -90,6 +90,45 @@ public static class LocalizationService
         ["Settings.TabStorage"] = ("Tab Storage", "Хранилище вкладок"),
         ["Settings.ResetBtn"] = ("Reset Defaults", "Сбросить настройки"),
 
+        // Game automation (Settings tab)
+        ["Settings.GameAuto.Section"] = ("GAME AUTOMATION", "АВТОМАТИЗАЦИЯ ИГР"),
+        ["Settings.GameAuto.On"] = ("Enabled", "Включено"),
+        ["Settings.GameAuto.Off"] = ("Disabled", "Выключено"),
+        ["Settings.GameAuto.WinMode.Title"] = ("Turn on Windows Game Mode", "Включать игровой режим Windows"),
+        ["Settings.GameAuto.WinMode.Desc"] = ("When a game starts, switches on Windows Game Mode if it is off. The setting stays on afterwards.", "При запуске игры включает игровой режим Windows, если он выключен. После игры настройка остаётся включённой."),
+        ["Settings.GameAuto.Mouse.Title"] = ("Disable mouse acceleration in shooters", "Отключать ускорение мыши в шутерах"),
+        ["Settings.GameAuto.Mouse.Desc"] = ("Turned off while a shooter is running and restored when it closes.", "Выключается, пока запущен шутер, и возвращается после его закрытия."),
+        ["Settings.GameAuto.Sticky.Title"] = ("Disable Sticky Keys in games", "Отключать залипание клавиш в играх"),
+        ["Settings.GameAuto.Sticky.Desc"] = ("Stops the Sticky Keys pop-up in every game and restores it after the game closes.", "Убирает окно залипания клавиш во всех играх и возвращает его после закрытия игры."),
+        ["Settings.GameAuto.Shooters.Title"] = ("Your shooters", "Свои шутеры"),
+        ["Settings.GameAuto.Shooters.Desc"] = ("Extra shooter process names, comma-separated (for example: valorant, cs2). Well-known shooters are detected automatically.", "Дополнительные процессы шутеров через запятую (например: valorant, cs2). Известные шутеры определяются автоматически."),
+
+        // Tweaks Tab
+        ["Tweaks.Title"] = ("Tweaks", "Твики"),
+        ["Tweaks.Subtitle"] = ("Small Windows settings for gaming and everyday comfort, switched one at a time", "Небольшие настройки Windows для игр и повседневного удобства, каждая включается отдельно"),
+        ["Tweaks.Info"] = ("Tweaks change only your own user settings, need no administrator rights, and save the original value first, so \"Revert\" always puts things back as they were.", "Твики меняют только настройки вашей учётной записи, не требуют прав администратора и сначала сохраняют исходное значение, поэтому «Вернуть» всегда восстанавливает прежнее состояние."),
+        ["Tweaks.Apply"] = ("Apply", "Применить"),
+        ["Tweaks.Revert"] = ("Revert", "Вернуть"),
+        ["Tweaks.StateApplied"] = ("Applied", "Применено"),
+        ["Tweaks.StateNotApplied"] = ("Not applied", "Не применено"),
+        ["Tweaks.StatePartial"] = ("Partially applied", "Применено частично"),
+        ["Tweaks.NoteExplorer"] = ("Reopen File Explorer windows to see the change.", "Чтобы увидеть изменение, откройте окна Проводника заново."),
+        ["Tweaks.NoteSignOut"] = ("Takes full effect after you sign out and back in.", "Полностью вступит в силу после выхода из системы и повторного входа."),
+        ["Tweaks.StatusApplied"] = ("Tweak applied: {0}", "Твик применён: {0}"),
+        ["Tweaks.StatusReverted"] = ("Tweak reverted: {0}", "Твик возвращён: {0}"),
+        ["Tweaks.RestartExplorer"] = ("Restart Explorer", "Перезапустить Проводник"),
+        ["Tweaks.RestartExplorerTip"] = ("Closes open File Explorer windows and starts it again, so shell tweaks show up", "Закрывает открытые окна Проводника и запускает его заново, чтобы изменения проводника применились"),
+        ["Tweaks.RestartExplorerConfirm"] = ("File Explorer will restart: open folder windows will close, and the taskbar will disappear for a few seconds. Save anything you are copying first.", "Проводник перезапустится: открытые окна папок закроются, а панель задач на несколько секунд пропадёт. Сначала дождитесь окончания копирования файлов."),
+        ["Tweaks.RestartExplorerYes"] = ("Restart", "Перезапустить"),
+        ["Tweaks.RestartExplorerNo"] = ("Cancel", "Отмена"),
+        ["Tweaks.StatusExplorerRestarted"] = ("File Explorer restarted", "Проводник перезапущен"),
+        ["Tweaks.Group.Games"] = ("Games", "Игры"),
+        ["Tweaks.Group.Input"] = ("Mouse and keyboard", "Мышь и клавиатура"),
+        ["Tweaks.Group.Explorer"] = ("File Explorer", "Проводник"),
+        ["Tweaks.Group.Privacy"] = ("Privacy", "Приватность"),
+        ["Tweaks.Group.System"] = ("System", "Система"),
+        ["Tweaks.StatusFailed"] = ("Tweak failed: {0}. {1}", "Не удалось изменить твик: {0}. {1}"),
+
         // Status & Messages
         ["Status.Ready"] = ("Ready", "Готов к работе")
     };

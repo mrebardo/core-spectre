@@ -24,7 +24,7 @@ public class UserSettingsModel
     public string WatchedDriveLetter { get; set; } = "C";
     public bool IncludeLaunchers { get; set; } = false;
     public string PurgeMode { get; set; } = "RAM";
-    public List<string> ActiveTabs { get; set; } = new() { "overview", "ram", "storage", "games", "settings" };
+    public List<string> ActiveTabs { get; set; } = new() { "overview", "ram", "storage", "games", "tweaks", "settings" };
     public List<string> VaultTabs { get; set; } = new();
 
     // Storage cleanup customization options
@@ -52,6 +52,12 @@ public class UserSettingsModel
     public string HudDriveLetter { get; set; } = "";
     public List<string> ProcessWhitelist { get; set; } = new();
     public List<string> CustomGameProcesses { get; set; } = new();
+
+    // Game automation (turns tweaks on/off together with games)
+    public bool GameAutoWindowsGameMode { get; set; } = true;
+    public bool GameDisableMouseAccelInShooters { get; set; } = false;
+    public bool GameDisableStickyKeys { get; set; } = false;
+    public List<string> CustomShooterProcesses { get; set; } = new();
 }
 
 public record CoreSpectreBackupEnvelope(
@@ -181,7 +187,7 @@ public static class SettingsPersistenceService
         model.DiskGrowthLookbackMinutes = Math.Clamp(model.DiskGrowthLookbackMinutes, 1, DiskGrowthHistory.MaxLookbackMinutes);
         model.WatchedDriveLetter = NormalizeDriveLetter(model.WatchedDriveLetter);
         model.HudDriveLetter = string.IsNullOrWhiteSpace(model.HudDriveLetter) ? "" : NormalizeDriveLetter(model.HudDriveLetter, "");
-        model.ActiveTabs ??= new List<string> { "overview", "ram", "storage", "games", "settings" };
+        model.ActiveTabs ??= new List<string> { "overview", "ram", "storage", "games", "tweaks", "settings" };
         model.VaultTabs ??= new List<string>();
         model.DisabledCleanupTargets ??= new List<string>();
         model.ProcessWhitelist ??= new List<string>();

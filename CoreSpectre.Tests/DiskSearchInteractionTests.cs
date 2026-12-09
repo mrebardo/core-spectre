@@ -451,6 +451,21 @@ public class DiskSearchInteractionTests
         }
     }
 
+    [Fact]
+    public Task LacksRecycleBin_DetectsNetworkPaths_AndKeepsFixedDrivesOnRecycleBin() => OnStaAsync(() =>
+    {
+        // Network (UNC) paths have no Recycle Bin, so deletion there is permanent.
+        Assert.True(DiskAnalysisView.LacksRecycleBin(@"\\server\share\folder\file.bin"));
+
+        // The system drive is a fixed disk and must keep the normal "move to Recycle Bin" flow.
+        string systemFile = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Assert.False(DiskAnalysisView.LacksRecycleBin(systemFile));
+
+        // Garbage input must never be reported as permanent deletion.
+        Assert.False(DiskAnalysisView.LacksRecycleBin(""));
+        return Task.CompletedTask;
+    });
+
     private static Task OnStaAsync(Func<Task> action)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
